@@ -1,0 +1,24 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS & editor metadata
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Secrets, local session DBs, & model weights
+.env
+.env.*
+*.db
+*.db-*
+*.litertlm
+*oauth_tokens*.json
+
+# Auto-generated Antigravity harness system skills
+skills/system/
