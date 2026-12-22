@@ -36,6 +36,7 @@ from guardrails_manager import (
     ToolTokenRecord,
     VALID_SPECULATIVE_MODES,
     build_local_litert_payload,
+    classify_tool_payload_key,
     compute_litert_context_limits,
     count_litert_tokens,
     discover_local_litert_models,
@@ -3557,12 +3558,22 @@ class GemmaTuiApp(App[None]):
             else (widget.display_name if widget else fallback_name)
         )
         is_heavy = token_count >= HEAVY_TOOL_TOKEN_THRESHOLD
+        raw_tname = widget.tool_name if widget else fallback_name
+        summary_hint = widget.summary if widget else ""
+        rec_cat = (
+            "mcp"
+            if (widget and widget.server_name)
+            else classify_tool_payload_key(raw_tname, summary_hint)
+        )
         if widget is not None and widget._token_record is not None:
             widget._token_record.label = label_summary
             widget._token_record.tokens = token_count
             widget._token_record.heavy = is_heavy
+            widget._token_record.category = rec_cat
         else:
-            rec = ToolTokenRecord(label=label_summary, tokens=token_count, heavy=is_heavy)
+            rec = ToolTokenRecord(
+                label=label_summary, tokens=token_count, heavy=is_heavy, category=rec_cat
+            )
             self._tool_token_ledger.append(rec)
             if widget is not None:
                 widget._token_record = rec
@@ -3702,7 +3713,7 @@ class GemmaTuiApp(App[None]):
                 "Quick Reference (press F1, `/manual`, or `/help <topic>` for the full User Guide):\n"
                 "  /manual | /help <topic>  Open interactive Markdown User Guide (`F1`, e.g. `/help hooks`, `/help mcp`)\n"
                 "  /guardrails              Open Sandbox, KV Window, MTP, Truncation, Budget & Schema (Ctrl+F)\n"
-                "  /context [window 128k]   Show exact C++ KV-cache gauge or resize KV window (32k/64k/128k/256k)\n"
+                "  /context [mcp|skill|tool|agent|context|prompt|window N]  6-way C++ context breakdown or resize\n"
                 "  /model [alias] [backend] List imported `.litertlm` models or hot-switch model & backend\n"
                 "  /backend [gpu|npu|cpu]   Inspect accelerator status (Metal, TensorRT-RTX, Core AI, OpenVINO) or switch\n"
                 "  /mtp [off|adaptive|on]   Toggle Multi-Token Prediction (MTP) speculative decoding\n"
@@ -3921,7 +3932,12 @@ class GemmaTuiApp(App[None]):
             if resolved_att.kind == "image":
                 att_tok_note = " (+280 vision tok)"
                 self._tool_token_ledger.append(
-                    ToolTokenRecord(label=f"attach {resolved_att.filename}", tokens=280, heavy=False)
+                    ToolTokenRecord(
+                        label=f"attach {resolved_att.filename}",
+                        tokens=280,
+                        heavy=False,
+                        category="prompt",
+                    )
                 )
             elif resolved_att.text_fallback:
                 t_cnt, t_ex = count_litert_tokens(self._agent, resolved_att.text_fallback)
@@ -3932,6 +3948,7 @@ class GemmaTuiApp(App[None]):
                         label=f"attach {resolved_att.filename}",
                         tokens=t_cnt,
                         heavy=(t_cnt >= HEAVY_TOOL_TOKEN_THRESHOLD),
+                        category="prompt",
                     )
                 )
             extra_note = ""
@@ -4695,7 +4712,34 @@ class GemmaTuiApp(App[None]):
         )
 
     async def _handle_budget_command(self, arg: str, *, usage_only: bool = False) -> None:
-        if usage_only or not arg or arg.strip().lower() == "status":
+        cat_aliases = {
+            "mcp": "mcp",
+            "mcps": "mcp",
+            "skill": "skill",
+            "skills": "skill",
+            "tool": "tool",
+            "tools": "tool",
+            "agent": "agent",
+            "agents": "agent",
+            "subagent": "agent",
+            "subagents": "agent",
+            "context": "context",
+            "system": "context",
+            "harness": "context",
+            "prompt": "prompt",
+            "prompts": "prompt",
+        }
+        trimmed_arg = arg.strip().lower()
+        filter_cat = cat_aliases.get(trimmed_arg) if usage_only else None
+
+        if usage_only and trimmed_arg and trimmed_arg != "status" and filter_cat is None:
+            self.post_system_notice(
+                "Usage: `/context` (full 6-category breakdown), `/context <mcp|skill|tool|agent|context|prompt>`, "
+                "or `/context window <32k|64k|128k|256k>`."
+            )
+            return
+
+        if usage_only or not trimmed_arg or trimmed_arg == "status":
             snap = read_litert_context_snapshot(
                 self._agent,
                 compaction_ceiling=self._compaction_ceiling,
@@ -4718,12 +4762,40 @@ class GemmaTuiApp(App[None]):
                 f"•  Last step: +{snap.last_delta_tokens:,} tok  •  Model steps: {snap.model_steps}",
                 f"  MTP speculative: {mtp_str}  •  Tool truncation: {trunc_str}  •  BudgetConfig: {self.budget_settings.summary_str()}",
             ]
-            if self._tool_token_ledger:
-                top_calls = sorted(self._tool_token_ledger, key=lambda r: r.tokens, reverse=True)[:5]
-                lines.append("🔎 Largest Tool / Attachment Payloads This Session:")
+
+            if snap.buckets:
+                buckets_to_show = (
+                    [b for b in snap.buckets if b.key == filter_cat]
+                    if filter_cat
+                    else list(snap.buckets)
+                )
+                hdr_suffix = f" [{filter_cat.upper()}]" if filter_cat else " (by MCP / Skill / Tool / Agent / Context / Prompt)"
+                lines.append(f"🧩 Exact KV-Cache Attribution{hdr_suffix}:")
+                denom_kv = max(1, snap.kv_tokens)
+                for b in buckets_to_show:
+                    kv_share = (b.tokens / denom_kv) * 100.0 if snap.kv_tokens > 0 else 0.0
+                    mini_bar = render_context_bar(kv_share, width=12)
+                    lines.append(
+                        f"  {b.label:<11} [{mini_bar}] {b.tokens:>7,} tok ({kv_share:>5.1f}% KV)  •  {b.detail}"
+                    )
+            elif snap.kv_tokens == 0:
+                lines.append(
+                    "🧩 Exact KV-Cache Attribution: send a message first to populate the KV cache "
+                    "(or filter anytime with `/context mcp|skill|tool|agent|context|prompt`)."
+                )
+
+            matching_ledger = (
+                [r for r in self._tool_token_ledger if r.category == filter_cat]
+                if filter_cat
+                else list(self._tool_token_ledger)
+            )
+            if matching_ledger:
+                top_calls = sorted(matching_ledger, key=lambda r: r.tokens, reverse=True)[:5]
+                scope_lbl = f" [{filter_cat.upper()}]" if filter_cat else ""
+                lines.append(f"🔎 Largest Recorded Payloads This Session{scope_lbl}:")
                 for idx, rec in enumerate(top_calls, 1):
                     flag = "  [⚠ HEAVY]" if rec.heavy else ""
-                    lines.append(f"  {idx}. {rec.label} — +{rec.tokens:,} tok{flag}")
+                    lines.append(f"  {idx}. [{rec.category}] {rec.label} — +{rec.tokens:,} tok{flag}")
             self.post_system_notice("\n".join(lines))
             return
 

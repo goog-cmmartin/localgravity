@@ -247,13 +247,15 @@ Managed by [guardrails_manager.py](guardrails_manager.py) (`Ctrl+F` or `/guardra
 ### 1. Exact C++ LiteRT Context Window Gauge, Scalable 32K–256K KV Cache, MTP & Accelerators
 Unlike approximate character heuristics, `gemma4-tui` reads **exact token counts** directly from `litert-lm`'s C++ engine (`conv.token_count` and `engine.tokenize()` inside `server.engine_lock`) and scales cleanly across desktop GPU/NPU accelerators:
 - **Live Status Bar KV-Cache Gauge & Scalable Context (`32K`–`256K`):** Displays `Ctx: 15.4k/41.0k (38%)` after every model step — comparing live KV-cache occupancy against the derived auto-compaction ceiling (`40,960` at default `64k`, `106,496` at `128k`, `237,568` at `256k`, or `20,480` at `32k`), escalating to `⚠ Ctx:` at ≥70% and `🔥 Ctx:` at ≥85%.
+- **6-Category Exact KV-Cache Attribution (`/context`):** Slices system XML blocks, memoizes C++ `engine.tokenize()` across OpenAI tool schemas and conversation turns, and reconciles 100% of `conv.token_count` into **`🛠 Tool`** (workspace schemas + outputs), **`🧭 Context`** (system instructions + compaction summary), **`💬 Prompt`** (user prompts/attachments + model thoughts/replies), **`🤖 Agent`** (subagent catalog + schemas + runs), **`📚 Skill`** (`SKILL.md` catalog + lookup schemas + loaded skill reads), and **`🔌 MCP`** (server catalog + schemas + lazy JSON schema reads + calls).
 - **Per-Tool-Call Token Badges & Heavy-Payload Alerts:** Every tool card (`view_file`, `search_directory`, `run_command`, `call_mcp_tool`, etc.) measures the verbatim `ToolResponse` string entering the KV cache (`+420 tok` or `⚠ HEAVY +6.8k tok` when ≥3,000 tokens) and posts a proactive `⚠ Large tool output` notice if no truncation cap is set. (Attached images also record their exact `+280 vision tok` budget.)
 - **Desktop Accelerators, Adaptive MTP & Model Switcher:**
   - Supports `--backend gpu` (**Apple Metal** / WebGPU) and `--backend npu` (**NVIDIA TensorRT-RTX** via `ai-edge-litert-sdk-nvidia`, **Apple Core AI ANE** on macOS 27+ via `ai-edge-litert-sdk-apple-coreai`, and **Intel OpenVINO NPU** via `litert-lm[intel]`).
   - Supports **Multi-Token Prediction (MTP)** via `SpeculativeDecodingConfig` (`off`, `adaptive`, `on`).
 - **Context, Accelerator, MTP & Model Commands:**
 ```text
-/context                      # Visual [████░░░░░░] KV bar, headroom, peak KV, & Top 5 largest tool/attachment calls
+/context                      # Full 6-way KV attribution (Tool / Context / Prompt / Agent / Skill / MCP) + heavy calls
+/context mcp                  # Drill into MCP catalog, schemas, lazy JSON reads, & MCP calls (also: skill|tool|agent|context|prompt)
 /context window 128k          # Resize C++ KV-cache capacity live (supports 16k, 32k, 64k, 128k, 256k)
 /model                        # List ~/.litert-lm/models/* aliases with size, GPU/NPU backends, vision/audio, & MTP
 /model gemma4-26b gpu         # Hot-switch active checkpoint & backend preserving conversation history
@@ -382,7 +384,7 @@ Accepts `-p/--prompt`, `-i/--image`, `-a/--attach`, `-w/--workspace`, `--model/-
 | :--- | :--- | :--- |
 | `/help [topic]` | `/manual`, `/guide`, `/docs` (`F1`) | Inline quick cheat sheet (no args) or interactive Markdown manual jumped to `topic` |
 | `/guardrails` | `/limits` (`Ctrl+F`) | Open OS Sandbox, KV Window, MTP, Truncation, `BudgetConfig` & `response_schema` dashboard |
-| `/context [window <size>]` | `/usage` | Show exact C++ KV-cache visual bar & heavy calls, or resize KV window (`32k`–`256k`) |
+| `/context [mcp\|skill\|tool\|agent\|context\|prompt\|window <size>]` | `/usage` | Show 6-way C++ KV-cache attribution, filter by category, or resize KV window (`32k`–`256k`) |
 | `/model [alias] [gpu\|npu\|cpu]` | `/models` | List locally imported `.litertlm` checkpoints or hot-switch model & backend |
 | `/backend [status\|gpu\|npu\|cpu]` | `/accelerator` | Inspect accelerator preflight status (Metal, TensorRT-RTX, Core AI, OpenVINO) or switch |
 | `/mtp [off\|adaptive\|on\|toggle]` | `/speculative` | Configure Multi-Token Prediction (MTP) speculative decoding |

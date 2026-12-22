@@ -10,6 +10,7 @@ import mimetypes
 import os
 import pathlib
 import platform
+import re
 import sys
 import threading
 from typing import Any
@@ -934,8 +935,20 @@ class ScalableLiteRTAgentConfig(LiteRTAgentConfig):
 
 
 @dataclass(frozen=True)
+class ContextBucket:
+    """Exact token attribution for one context dimension (`tool`, `context`, `prompt`, `agent`, `skill`, `mcp`)."""
+
+    key: str
+    label: str
+    tokens: int
+    static_tokens: int
+    dynamic_tokens: int
+    detail: str
+
+
+@dataclass(frozen=True)
 class LiteRTContextSnapshot:
-    """Thread-safe snapshot of exact C++ LiteRT KV-cache occupancy."""
+    """Thread-safe snapshot of exact C++ LiteRT KV-cache occupancy and 6-way category attribution."""
 
     kv_tokens: int = 0
     peak_kv_tokens: int = 0
@@ -943,6 +956,7 @@ class LiteRTContextSnapshot:
     model_steps: int = 0
     compaction_ceiling: int = LITERT_COMPACTION_CEILING
     max_kv_tokens: int = LITERT_MAX_KV_TOKENS
+    buckets: tuple[ContextBucket, ...] = ()
 
     @property
     def compaction_pct(self) -> float:
@@ -962,6 +976,7 @@ class ToolTokenRecord:
     label: str
     tokens: int
     heavy: bool
+    category: str = "tool"
 
 
 def render_context_bar(pct: float, width: int = 20) -> str:
@@ -970,9 +985,374 @@ def render_context_bar(pct: float, width: int = 20) -> str:
     return "█" * filled + "░" * max(0, width - filled)
 
 
+_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
+    "invoke_subagent",
+    "define_subagent",
+    "manage_subagents",
+    "send_message",
+    "run_workflow",
+    "swarm",
+})
+_SKILL_TOOL_NAMES: frozenset[str] = frozenset({
+    "list_skills",
+    "lookup_skill",
+    "lookup_skills",
+    "get_skill_resources",
+})
+_MCP_DISPATCH_TOOL_NAMES: frozenset[str] = frozenset({
+    "call_mcp_tool",
+    "list_resources",
+    "read_resource",
+})
+_WORKSPACE_TOOL_NAMES: frozenset[str] = frozenset({
+    "view_file",
+    "read_file",
+    "replace_file_content",
+    "edit_file",
+    "multi_replace_file_content",
+    "write_to_file",
+    "create_file",
+    "write_file",
+    "grep_search",
+    "search_directory",
+    "find_by_name",
+    "find_file",
+    "list_dir",
+    "list_directory",
+    "run_command",
+    "command_status",
+    "send_command_input",
+    "read_url_content",
+    "search_web",
+    "ask_question",
+    "schedule",
+    "manage_task",
+    "update_steps",
+    "finish",
+    "consult_cloud_architect",
+})
+
+_XML_MCP_RE = re.compile(r"<mcp_servers>.*?</mcp_servers>", re.DOTALL)
+_XML_SKILLS_RE = re.compile(r"<skills>.*?</skills>", re.DOTALL)
+_XML_AGENTS_RE = re.compile(r"<(?:subagents|messaging)>.*?</(?:subagents|messaging)>", re.DOTALL)
+_XML_CTX_SUMMARY_RE = re.compile(r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>", re.DOTALL)
+_XML_HARNESS_META_RE = re.compile(
+    r"<(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA)>.*?</(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA)>",
+    re.DOTALL,
+)
+
+
+def _proportional_ints(weights: dict[str, int], target_total: int) -> dict[str, int]:
+    """Distributes `target_total` across `weights` keys proportionally using largest-remainder rounding."""
+    if target_total <= 0:
+        return {k: 0 for k in weights}
+    w_sum = sum(max(0, v) for v in weights.values())
+    if w_sum <= 0:
+        keys = list(weights.keys())
+        out = {k: 0 for k in keys}
+        if keys:
+            out[keys[0]] = target_total
+        return out
+
+    exact_quotas = {k: (max(0, v) * target_total) / w_sum for k, v in weights.items()}
+    floors = {k: int(q) for k, q in exact_quotas.items()}
+    rem = target_total - sum(floors.values())
+    if rem > 0:
+        ranked = sorted(exact_quotas.keys(), key=lambda k: (exact_quotas[k] - floors[k], weights[k]), reverse=True)
+        for k in ranked[:rem]:
+            floors[k] += 1
+    return floors
+
+
+def _classify_tool_schema_key(fn_name: str) -> str:
+    if fn_name in _SUBAGENT_TOOL_NAMES:
+        return "agent"
+    if fn_name in _SKILL_TOOL_NAMES:
+        return "skill"
+    if fn_name in _MCP_DISPATCH_TOOL_NAMES or fn_name not in _WORKSPACE_TOOL_NAMES:
+        return "mcp"
+    return "tool"
+
+
+def classify_tool_payload_key(fn_name: str, target_path: str = "") -> str:
+    norm_path = target_path.replace("\\", "/").lower()
+    if fn_name in ("view_file", "read_file") and norm_path:
+        if "/mcp/" in norm_path and norm_path.endswith(".json"):
+            return "mcp"
+        if norm_path.endswith("/skill.md") or norm_path == "skill.md" or "/skills/" in norm_path:
+            return "skill"
+    return _classify_tool_schema_key(fn_name)
+
+
+def _compute_context_buckets(
+    server: Any,
+    messages: list[Any],
+    tools: list[Any] | None,
+    after_kv: int,
+) -> list[dict[str, Any]]:
+    """Computes exact 6-way context attribution (`tool`, `context`, `prompt`, `agent`, `skill`, `mcp`)
+    inside `server.engine_lock` using memoized C++ SentencePiece tokenization reconciled to `after_kv`.
+    """
+    engine = getattr(server, "engine", None)
+    memo: dict[tuple[int, int], int] = getattr(server, "_gemma_tok_memo", None) or {}
+    if len(memo) > 1024:
+        memo.clear()
+    server._gemma_tok_memo = memo
+
+    def _tok(text: str) -> int:
+        if not text:
+            return 0
+        key = (len(text), hash(text))
+        cached = memo.get(key)
+        if cached is not None:
+            return cached
+        if engine is not None and hasattr(engine, "tokenize"):
+            try:
+                cnt = len(engine.tokenize(text))
+            except Exception:
+                cnt = max(1, len(text.encode("utf-8")) // 4)
+        else:
+            cnt = max(1, len(text.encode("utf-8")) // 4)
+        memo[key] = cnt
+        return cnt
+
+    # 1. Measure OpenAI tool schemas grouped by category
+    schema_raw = {"tool": 0, "agent": 0, "skill": 0, "mcp": 0}
+    schema_counts = {"tool": 0, "agent": 0, "skill": 0, "mcp": 0}
+    for t_obj in tools or ():
+        try:
+            desc = t_obj.get_tool_description() if hasattr(t_obj, "get_tool_description") else t_obj
+            if not isinstance(desc, dict):
+                continue
+            fn_name = str(desc.get("function", {}).get("name") or "")
+            cat = _classify_tool_schema_key(fn_name)
+            schema_counts[cat] += 1
+            schema_raw[cat] += _tok(json.dumps(desc, ensure_ascii=False))
+        except Exception:
+            continue
+
+    # 2. Measure messages across system, user, model, and tool turns
+    sys_core_tok = 0
+    ctx_summary_tok = 0
+    harness_meta_tok = 0
+    mcp_cat_tok = 0
+    skill_cat_tok = 0
+    agent_cat_tok = 0
+
+    dyn_counts = {"tool": 0, "agent": 0, "skill": 0, "mcp": 0}
+    dyn_toks = {"tool": 0, "agent": 0, "skill": 0, "mcp": 0}
+    user_prompt_tok = 0
+    model_reply_tok = 0
+    pending_call_targets: list[tuple[str, str]] = []
+
+    for msg in messages:
+        if msg is None:
+            continue
+        role_obj = getattr(msg, "role", None)
+        role = str(getattr(role_obj, "value", role_obj) or "").lower()
+        contents = getattr(msg, "contents", None) or ()
+
+        if role in ("system", "developer"):
+            full_sys = "\n".join(
+                str(getattr(c, "text", "")) for c in contents if hasattr(c, "text")
+            )
+            rem = full_sys
+            for m in _XML_MCP_RE.findall(rem):
+                mcp_cat_tok += _tok(m)
+            rem = _XML_MCP_RE.sub("", rem)
+            for m in _XML_SKILLS_RE.findall(rem):
+                skill_cat_tok += _tok(m)
+            rem = _XML_SKILLS_RE.sub("", rem)
+            for m in _XML_AGENTS_RE.findall(rem):
+                agent_cat_tok += _tok(m)
+            rem = _XML_AGENTS_RE.sub("", rem)
+            sys_core_tok += _tok(rem)
+
+        elif role == "user":
+            for c in contents:
+                txt = getattr(c, "text", None)
+                if isinstance(txt, str) and txt:
+                    rem_u = txt
+                    for m in _XML_CTX_SUMMARY_RE.findall(rem_u):
+                        ctx_summary_tok += _tok(m)
+                    rem_u = _XML_CTX_SUMMARY_RE.sub("", rem_u)
+                    for m in _XML_HARNESS_META_RE.findall(rem_u):
+                        harness_meta_tok += _tok(m)
+                    rem_u = _XML_HARNESS_META_RE.sub("", rem_u)
+                    user_prompt_tok += _tok(rem_u.strip())
+                elif type(c).__name__ in ("ImageFile", "ImageBytes"):
+                    user_prompt_tok += 280
+                elif type(c).__name__ in ("AudioFile", "AudioBytes"):
+                    user_prompt_tok += 256
+
+        elif role in ("model", "assistant"):
+            channels = getattr(msg, "channels", None) or {}
+            thought = channels.get("thought", "")
+            if isinstance(thought, str) and thought:
+                model_reply_tok += _tok(thought)
+            for c in contents:
+                txt = getattr(c, "text", None)
+                if isinstance(txt, str) and txt:
+                    model_reply_tok += _tok(txt)
+
+            pending_call_targets = []
+            for tc in getattr(msg, "tool_calls", None) or ():
+                tc_name = str(getattr(tc, "name", "") or "")
+                tc_args = getattr(tc, "arguments", None) or {}
+                path_hint = ""
+                if isinstance(tc_args, dict):
+                    path_hint = str(
+                        tc_args.get("Path")
+                        or tc_args.get("path")
+                        or tc_args.get("TargetFile")
+                        or tc_args.get("ScriptPath")
+                        or ""
+                    )
+                pending_call_targets.append((tc_name, path_hint))
+                cat = classify_tool_payload_key(tc_name, path_hint)
+                try:
+                    tc_tok = _tok(tc_name + json.dumps(tc_args, ensure_ascii=False, default=str))
+                except Exception:
+                    tc_tok = _tok(tc_name)
+                dyn_toks[cat] += tc_tok
+
+        elif role == "tool":
+            call_idx = 0
+            for c in contents:
+                t_name = str(getattr(c, "name", "") or "")
+                if not t_name and call_idx < len(pending_call_targets):
+                    t_name = pending_call_targets[call_idx][0]
+                path_hint = ""
+                if call_idx < len(pending_call_targets) and pending_call_targets[call_idx][0] == t_name:
+                    path_hint = pending_call_targets[call_idx][1]
+                elif pending_call_targets:
+                    for p_name, p_path in pending_call_targets:
+                        if p_name == t_name:
+                            path_hint = p_path
+                            break
+                call_idx += 1
+                raw_resp = getattr(c, "response", "")
+                resp_str = (
+                    raw_resp
+                    if isinstance(raw_resp, str)
+                    else json.dumps(raw_resp, ensure_ascii=False, default=str)
+                )
+                cat = classify_tool_payload_key(t_name, path_hint)
+                dyn_counts[cat] += 1
+                dyn_toks[cat] += _tok(resp_str)
+            pending_call_targets = []
+
+    msg_static = {
+        "context": sys_core_tok,
+        "tool": 0,
+        "agent": agent_cat_tok,
+        "skill": skill_cat_tok,
+        "mcp": mcp_cat_tok,
+        "prompt": 0,
+    }
+    msg_dynamic = {
+        "context": ctx_summary_tok + harness_meta_tok,
+        "tool": dyn_toks["tool"],
+        "agent": dyn_toks["agent"],
+        "skill": dyn_toks["skill"],
+        "mcp": dyn_toks["mcp"],
+        "prompt": user_prompt_tok + model_reply_tok,
+    }
+    msg_sum = sum(msg_static.values()) + sum(msg_dynamic.values())
+    schema_total_raw = sum(schema_raw.values())
+
+    if after_kv > msg_sum and schema_total_raw > 0:
+        schema_kv = _proportional_ints(schema_raw, after_kv - msg_sum)
+        static_final = {
+            k: msg_static[k] + schema_kv.get(k, 0)
+            for k in ("tool", "context", "prompt", "agent", "skill", "mcp")
+        }
+        dynamic_final = dict(msg_dynamic)
+    else:
+        raw_static = {
+            k: msg_static[k] + schema_raw.get(k, 0)
+            for k in ("tool", "context", "prompt", "agent", "skill", "mcp")
+        }
+        raw_combined = {k: raw_static[k] + msg_dynamic[k] for k in raw_static}
+        scaled_totals = _proportional_ints(raw_combined, after_kv)
+        static_final = {}
+        dynamic_final = {}
+        for k, tot_k in scaled_totals.items():
+            denom = raw_combined[k]
+            if denom <= 0:
+                static_final[k] = 0
+                dynamic_final[k] = 0
+            else:
+                st_k = int(round((raw_static[k] / denom) * tot_k))
+                st_k = min(tot_k, max(0, st_k))
+                static_final[k] = st_k
+                dynamic_final[k] = tot_k - st_k
+
+    # Proportional user vs model split inside `prompt` after any scaling
+    prompt_tot = dynamic_final["prompt"]
+    raw_pm = user_prompt_tok + model_reply_tok
+    u_scaled = int(round((user_prompt_tok / raw_pm) * prompt_tot)) if raw_pm > 0 else 0
+    m_scaled = max(0, prompt_tot - u_scaled)
+
+    ctx_dyn_note = (
+        f" + compaction/meta {format_token_count(dynamic_final['context'])}"
+        if dynamic_final["context"] > 0
+        else ""
+    )
+    details = {
+        "tool": (
+            f"{schema_counts['tool']} schemas ({format_token_count(static_final['tool'])}) + "
+            f"{dyn_counts['tool']} outputs ({format_token_count(dynamic_final['tool'])})"
+        ),
+        "context": f"system instructions ({format_token_count(static_final['context'])}){ctx_dyn_note}",
+        "prompt": (
+            f"user/attachments ({format_token_count(u_scaled)}) + "
+            f"model thoughts/replies ({format_token_count(m_scaled)})"
+        ),
+        "agent": (
+            f"catalog & {schema_counts['agent']} schemas ({format_token_count(static_final['agent'])}) + "
+            f"{dyn_counts['agent']} subagent/workflow runs ({format_token_count(dynamic_final['agent'])})"
+        ),
+        "skill": (
+            f"catalog & {schema_counts['skill']} schemas ({format_token_count(static_final['skill'])}) + "
+            f"{dyn_counts['skill']} skill reads ({format_token_count(dynamic_final['skill'])})"
+        ),
+        "mcp": (
+            f"catalog & {schema_counts['mcp']} schemas ({format_token_count(static_final['mcp'])}) + "
+            f"{dyn_counts['mcp']} MCP reads/calls ({format_token_count(dynamic_final['mcp'])})"
+            if (static_final["mcp"] > 0 or dynamic_final["mcp"] > 0)
+            else "0 active servers (enable via /mcp or Ctrl+G)"
+        ),
+    }
+    labels = {
+        "tool": "🛠 Tool",
+        "context": "🧭 Context",
+        "prompt": "💬 Prompt",
+        "agent": "🤖 Agent",
+        "skill": "📚 Skill",
+        "mcp": "🔌 MCP",
+    }
+
+    rows: list[dict[str, Any]] = []
+    for k in ("tool", "context", "prompt", "agent", "skill", "mcp"):
+        tot = static_final[k] + dynamic_final[k]
+        rows.append(
+            {
+                "key": k,
+                "label": labels[k],
+                "tokens": tot,
+                "static_tokens": static_final[k],
+                "dynamic_tokens": dynamic_final[k],
+                "detail": details[k],
+            }
+        )
+    rows.sort(key=lambda r: int(r["tokens"]), reverse=True)
+    return rows
+
+
 def install_litert_token_telemetry_shim() -> None:
-    """Hooks `LiteRTOpenAIHandler` inside `server.engine_lock` to record exact `conv.token_count`
-    and exact C++ SentencePiece token counts for incoming `ToolResponse` payloads.
+    """Hooks `LiteRTOpenAIHandler` inside `server.engine_lock` to record exact `conv.token_count`,
+    6-category context attribution, and exact SentencePiece token counts for `ToolResponse` payloads.
     """
     global _LITERT_TELEMETRY_SHIM_INSTALLED
     if _LITERT_TELEMETRY_SHIM_INSTALLED:
@@ -1027,6 +1407,7 @@ def install_litert_token_telemetry_shim() -> None:
         thinking_config: Any,
     ) -> Any:
         all_incoming = [*context_messages, prompt]
+        server._gemma_last_step_inputs = (all_incoming, tools)
         seen_idx = int(getattr(server, "_gemma_measured_msg_idx", 0) or 0)
         if len(all_incoming) < seen_idx:
             seen_idx = max(0, len(all_incoming) - 2)
@@ -1036,18 +1417,26 @@ def install_litert_token_telemetry_shim() -> None:
         with orig_get_or_create(server, context_messages, prompt, tools, thinking_config) as pair:
             yield pair
 
-    def _record_kv(server: Any, conv: Any, fallback_before_kv: int) -> None:
+    def _record_kv(server: Any, conv: Any, fallback_before_kv: int, assistant_msg: Any = None) -> None:
         try:
             after_kv = int(getattr(conv, "token_count", 0) or 0)
             prev = getattr(server, "_gemma_kv_telemetry", None) or {}
             prev_kv = int(prev.get("kv_tokens", fallback_before_kv))
             peak = max(int(prev.get("peak_kv_tokens", 0)), after_kv)
             steps = int(prev.get("model_steps", 0)) + 1
+            inputs_pair = getattr(server, "_gemma_last_step_inputs", None)
+            if inputs_pair is not None and after_kv > 0:
+                inc_msgs, inc_tools = inputs_pair
+                full_msgs = [*inc_msgs, assistant_msg] if assistant_msg is not None else list(inc_msgs)
+                bucket_rows = _compute_context_buckets(server, full_msgs, inc_tools, after_kv)
+            else:
+                bucket_rows = prev.get("buckets", [])
             server._gemma_kv_telemetry = {
                 "kv_tokens": after_kv,
                 "peak_kv_tokens": peak,
                 "last_delta_tokens": max(0, after_kv - prev_kv),
                 "model_steps": steps,
+                "buckets": bucket_rows,
             }
             kv_cb = getattr(server, "_gemma_on_kv_updated", None)
             if callable(kv_cb):
@@ -1064,7 +1453,7 @@ def install_litert_token_telemetry_shim() -> None:
         except Exception:
             before_kv = 0
         res = orig_stream(self, conv, prompt, model_name)
-        _record_kv(self.server, conv, before_kv)
+        _record_kv(self.server, conv, before_kv, res)
         return res
 
     def _patched_sync(self: Any, conv: Any, prompt: Any, model_name: str) -> Any:
@@ -1073,7 +1462,7 @@ def install_litert_token_telemetry_shim() -> None:
         except Exception:
             before_kv = 0
         res = orig_sync(self, conv, prompt, model_name)
-        _record_kv(self.server, conv, before_kv)
+        _record_kv(self.server, conv, before_kv, res)
         return res
 
     litert_server._get_or_create_conversation = _patched_get_or_create  # type: ignore[assignment]
@@ -1111,6 +1500,19 @@ def read_litert_context_snapshot(
             compaction_ceiling=compaction_ceiling,
             max_kv_tokens=max_kv_tokens,
         )
+    raw_buckets = raw.get("buckets") or []
+    parsed_buckets = tuple(
+        ContextBucket(
+            key=str(b.get("key", "")),
+            label=str(b.get("label", "")),
+            tokens=int(b.get("tokens", 0)),
+            static_tokens=int(b.get("static_tokens", 0)),
+            dynamic_tokens=int(b.get("dynamic_tokens", 0)),
+            detail=str(b.get("detail", "")),
+        )
+        for b in raw_buckets
+        if isinstance(b, dict)
+    )
     return LiteRTContextSnapshot(
         kv_tokens=int(raw.get("kv_tokens", 0)),
         peak_kv_tokens=int(raw.get("peak_kv_tokens", 0)),
@@ -1118,6 +1520,7 @@ def read_litert_context_snapshot(
         model_steps=int(raw.get("model_steps", 0)),
         compaction_ceiling=compaction_ceiling,
         max_kv_tokens=max_kv_tokens,
+        buckets=parsed_buckets,
     )
 
 

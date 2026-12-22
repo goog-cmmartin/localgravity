@@ -55,8 +55,8 @@ Runs **Gemma 4** (`26B-A4B`, `12B`, `E4B`, `E2B`) locally via **LiteRT-LM** and 
 
 1. **Exact LiteRT C++ KV-Cache Gauge, Per-Tool Token Badges & `/truncate`:**
    * **Zero-Guesswork On-Device Token Counts:** Hooks `litert-lm`'s C++ `conv.token_count` and SentencePiece `engine.tokenize()` inside `server.engine_lock` — showing live **`Ctx: 15.4k/41.0k (38%)`** occupancy in the status bar against LiteRT's `40,960`-token compaction ceiling (`65,536` max KV − `16,384` max output − `8,192` buffer, escalating to `⚠` at ≥70% and `🔥` at ≥85%).
-   * **Heavy Tool Call Detection:** Every `ToolCallWidget` displays its exact token injection (`+420 tok` or **`⚠ HEAVY +4.7k tok`** when ≥3,000 tokens) and posts an inline warning if an uncapped tool read or command floods the context window.
-   * Run **`/context`** (or `/usage`) to view a visual `[████░░░░░░]` context bar, compaction headroom, and Top 5 largest tool/attachment payloads, or **`/truncate 4k`** (`--max-tool-output-tokens 4000` / `Ctrl+F`) to cap single tool outputs via `ToolOutputTruncationConfig`.
+   * **6-Category Exact KV-Cache Attribution (`/context`):** Breaks down `conv.token_count` to the single token across **`🛠 Tool`** (workspace schemas + outputs), **`🧭 Context`** (system instructions + compaction summary), **`💬 Prompt`** (user prompts/attachments + model thoughts/replies), **`🤖 Agent`** (subagent catalog + schemas + runs), **`📚 Skill`** (`SKILL.md` catalog + lookup schemas + loaded skill reads), and **`🔌 MCP`** (server catalog + schemas + lazy JSON reads + calls). Filter any dimension directly via **`/context mcp|skill|tool|agent|context|prompt`**.
+   * **Heavy Tool Call Detection & `/truncate`:** Every `ToolCallWidget` displays its exact token injection (`+420 tok` or **`⚠ HEAVY +4.7k tok`** when ≥3,000 tokens) and posts an inline warning if an uncapped tool read floods the context window; cap single outputs anytime via **`/truncate 4k`** (`--max-tool-output-tokens 4000` / `Ctrl+F`).
 
 2. **OS Terminal Sandbox (`RunCommandConfig(enable_sandbox=True)` + `SandboxStatus`):**
    * Enabled **by default** (`🛡 Sandbox: ON` in the status bar; verified `SandboxStatus(available=True)` via macOS `exebox`).
@@ -141,7 +141,7 @@ Runs **Gemma 4** (`26B-A4B`, `12B`, `E4B`, `E2B`) locally via **LiteRT-LM** and 
 | :--- | :--- |
 | `/manual` / `/help <topic>` (`F1`) | Open interactive Markdown reader for [TUI_GUIDE.md](TUI_GUIDE.md) (`[`/`]` browse sections) |
 | `/guardrails` (`Ctrl+F`) | Open OS Sandbox, KV Window, MTP, Truncation, `BudgetConfig` & `response_schema` manager |
-| `/context [window 128k]` | Show exact C++ KV-cache bar & heavy calls (`/usage`), or resize KV window (`32k`–`256k`) |
+| `/context [mcp\|skill\|tool\|agent\|context\|prompt\|window N]` | Show 6-way C++ KV-cache attribution (`/usage`), filter by category, or resize KV window (`32k`–`256k`) |
 | `/model [alias] [gpu\|npu\|cpu]` | List imported `~/.litert-lm/models/*` checkpoints or hot-switch model & backend |
 | `/backend [gpu\|npu\|cpu]` | Inspect hardware accelerator preflight status (Metal, TensorRT-RTX, Core AI, OpenVINO) or switch |
 | `/mtp [off\|adaptive\|on]` | Toggle Multi-Token Prediction (MTP) speculative decoding (`/speculative`) |
