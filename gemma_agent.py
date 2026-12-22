@@ -13,10 +13,15 @@ from google.antigravity import Agent, LiteRTAgentConfig, policy, types
 from google.antigravity.utils.interactive import run_interactive_loop
 from gemma_tui import DEFAULT_STATE_DIR, discover_skills
 from guardrails_manager import (
+    ScalableLiteRTAgentConfig,
     SessionBudgetSettings,
     build_local_litert_payload,
+    format_model_display_name,
+    inspect_litert_accelerator,
     inspect_litert_modalities,
+    parse_positive_int,
     resolve_attachment_file,
+    resolve_model_reference,
     resolve_schema_spec,
 )
 from mcp_manager import McpConfigStore
@@ -71,20 +76,48 @@ def build_parser() -> argparse.ArgumentParser:
         help="Workspace directory for file and command tools (default: current directory).",
     )
     parser.add_argument(
+        "--model",
         "--model-path",
+        dest="model_path",
         default=DEFAULT_MODEL_PATH,
-        help=f"Path to .litertlm checkpoint (default: {DEFAULT_MODEL_PATH}).",
+        help="Model alias under ~/.litert-lm/models/ (e.g. 'gemma4-26b') or path to a .litertlm file.",
     )
     parser.add_argument(
         "--backend",
         choices=["gpu", "cpu", "npu"],
         default="gpu",
-        help="Hardware acceleration backend (default: gpu / Metal on Apple Silicon).",
+        help="Hardware backend: 'gpu' (Apple Metal / WebGPU), 'npu' (TensorRT-RTX / Apple Core AI / OpenVINO), or 'cpu'.",
     )
     parser.add_argument(
         "--speculative",
         action="store_true",
-        help="Enable multi-token speculative decoding.",
+        help="Enable Multi-Token Prediction (MTP) speculative decoding in adaptive mode.",
+    )
+    parser.add_argument(
+        "--speculative-mode",
+        choices=["off", "adaptive", "on"],
+        help="Explicit MTP speculative decoding mode ('off', 'adaptive', or 'on').",
+    )
+    parser.add_argument(
+        "--context-window",
+        default="64k",
+        metavar="TOKENS",
+        help="LiteRT KV-cache context window capacity (e.g. '32k', '64k', '128k', '256k'; default: 64k).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        metavar="DIR",
+        help="Directory for compiled engine / shader caches (Metal, TensorRT-RTX, Core AI).",
+    )
+    parser.add_argument(
+        "--vision-backend",
+        choices=["gpu", "cpu", "npu"],
+        help="Override backend for the vision encoder (default: auto-detected from ModelInfo).",
+    )
+    parser.add_argument(
+        "--dispatch-lib-dir",
+        metavar="DIR",
+        help="Optional explicit LiteRT NPU vendor dispatch library directory.",
     )
     parser.add_argument(
         "--allow-commands",
@@ -220,14 +253,14 @@ async def async_main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
-    model_path = os.path.expanduser(args.model_path)
+    model_path = resolve_model_reference(args.model_path)
     if not os.path.exists(model_path):
         print(
             f"Error: Model checkpoint not found at {model_path}\n"
-            "Import it first with:\n"
+            "Import a Gemma 4 checkpoint first with:\n"
             "  .venv/bin/litert-lm import \\\n"
             "    --from-huggingface-repo=litert-community/gemma-4-26B-A4B-it-litert-lm \\\n"
-            "    gemma-4-26B-A4B-it-gpu.litertlm gemma4-26b",
+            "    gemma-4-26B-A4B-it.litertlm gemma4-26b",
             file=sys.stderr,
         )
         return 1
@@ -302,14 +335,40 @@ async def async_main() -> int:
         max_tool_calls=args.max_tool_calls,
         max_model_calls=args.max_model_calls,
     )
+    ctx_presets = {"16k": 16_384, "32k": 32_768, "64k": 65_536, "128k": 131_072, "256k": 262_144}
+    raw_cw = str(args.context_window).strip().lower()
+    max_kv_tokens = ctx_presets[raw_cw] if raw_cw in ctx_presets else parse_positive_int(raw_cw)
+    spec_mode = args.speculative_mode if args.speculative_mode else ("adaptive" if args.speculative else "off")
+
     modality_info = inspect_litert_modalities(model_path)
+    acc_status = inspect_litert_accelerator(
+        args.backend,
+        model_path,
+        modality_info,
+        speculative_mode=spec_mode,
+        explicit_dispatch_dir=args.dispatch_lib_dir,
+    )
+    for w in acc_status.warnings:
+        print(f"[accelerator notice] {w}", file=sys.stderr)
+    if args.backend == "npu" and not acc_status.ready:
+        return 1
+
+    effective_spec_mode = spec_mode if modality_info.supports_speculative_decoding else "off"
 
     venv_bin = os.path.dirname(sys.executable)
-    config = LiteRTAgentConfig(
+    config = ScalableLiteRTAgentConfig(
         model_path=model_path,
         backend=args.backend,
+        cache_dir=os.path.abspath(os.path.expanduser(args.cache_dir)) if args.cache_dir else None,
+        vision_backend=args.vision_backend,
         audio_backend=modality_info.audio_backend if modality_info.audio else None,
-        enable_speculative_decoding=args.speculative,
+        max_kv_cache_tokens=max_kv_tokens,
+        speculative_mode=effective_spec_mode,
+        dispatch_lib_dir=(
+            os.path.abspath(os.path.expanduser(args.dispatch_lib_dir))
+            if args.dispatch_lib_dir
+            else None
+        ),
         workspaces=allowed_roots,
         app_data_dir=app_data_path,
         skills_paths=skill_dirs,
@@ -327,7 +386,7 @@ async def async_main() -> int:
         await run_oneshot(config, args, modality_info)
     else:
         print(
-            f"Starting local Gemma 4 26B Antigravity agent (backend={args.backend}, workspace={workspace})..."
+            f"Starting LocalGravity ({format_model_display_name(model_path)} on {acc_status.display_name}, workspace={workspace})..."
         )
         print("Type 'exit' or 'quit' (or press Ctrl+C) to end the session.\n")
         await run_interactive_loop(config)

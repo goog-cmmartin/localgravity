@@ -23,6 +23,7 @@ import uuid
 
 from google.antigravity import Agent, LiteRTAgentConfig, hooks, policy, types
 from guardrails_manager import (
+    AcceleratorStatus,
     BUDGET_STOP_REASONS,
     HEAVY_TOOL_TOKEN_THRESHOLD,
     LITERT_COMPACTION_CEILING,
@@ -30,16 +31,24 @@ from guardrails_manager import (
     LiteRTContextSnapshot,
     ResolvedAttachment,
     SCHEMA_PRESETS,
+    ScalableLiteRTAgentConfig,
     SessionBudgetSettings,
     ToolTokenRecord,
+    VALID_SPECULATIVE_MODES,
     build_local_litert_payload,
+    compute_litert_context_limits,
     count_litert_tokens,
+    discover_local_litert_models,
+    format_model_display_name,
     format_token_count,
+    inspect_litert_accelerator,
     inspect_litert_modalities,
+    normalize_speculative_mode,
     parse_positive_int,
     read_litert_context_snapshot,
     render_context_bar,
     resolve_attachment_file,
+    resolve_model_reference,
     resolve_schema_spec,
 )
 from mcp_manager import GLOBAL_AGY_MCP_CONFIG, McpConfigStore, McpServerEntry, ResolvedAuthStatus
@@ -1458,6 +1467,7 @@ class GuardrailsModal(ModalScreen[dict[str, Any] | None]):
     _TOKEN_BUDGET_STEPS: tuple[int | None, ...] = (None, 8_000, 32_000, 64_000, 128_000)
     _MODEL_BUDGET_STEPS: tuple[int | None, ...] = (None, 2, 5, 15, 30)
     _TRUNCATE_STEPS: tuple[int | None, ...] = (None, 2_000, 4_000, 8_000, 16_000)
+    _KV_WINDOW_STEPS: tuple[int, ...] = (32_768, 65_536, 131_072, 262_144)
 
     def __init__(
         self,
@@ -1466,6 +1476,9 @@ class GuardrailsModal(ModalScreen[dict[str, Any] | None]):
         sandbox_status: types.SandboxStatus | None,
         budget: SessionBudgetSettings,
         max_tool_output_tokens: int | None,
+        max_kv_tokens: int,
+        speculative_mode: str,
+        supports_mtp: bool,
         schema_label: str | None,
         schema_json: str | None,
         ctx_snapshot: LiteRTContextSnapshot,
@@ -1478,6 +1491,9 @@ class GuardrailsModal(ModalScreen[dict[str, Any] | None]):
         self._max_tokens = budget.max_total_tokens
         self._max_models = budget.max_model_calls
         self._max_tool_output_tokens = max_tool_output_tokens
+        self._max_kv_tokens = max_kv_tokens
+        self._speculative_mode = speculative_mode
+        self._supports_mtp = supports_mtp
         self._scope = budget.scope
         self._schema_label = schema_label
         self._schema_json = schema_json
@@ -1523,7 +1539,13 @@ class GuardrailsModal(ModalScreen[dict[str, Any] | None]):
             if snap.kv_tokens > 0
             else f"0 / {snap.compaction_ceiling:,} tok (compaction window • {snap.max_kv_tokens:,} max KV)"
         )
+        _, _, cur_ceiling = compute_litert_context_limits(self._max_kv_tokens)
         trunc_lbl = format_token_count(self._max_tool_output_tokens) if self._max_tool_output_tokens else "∞"
+        mtp_note = (
+            "Checkpoint includes MTP drafter (`Speculative Decoding: YES`)"
+            if self._supports_mtp
+            else "Current checkpoint has `Speculative Decoding: NO` (import v0.21+ unified/gpu model for MTP)"
+        )
         return [
             Option(
                 Text(
@@ -1534,8 +1556,22 @@ class GuardrailsModal(ModalScreen[dict[str, Any] | None]):
             ),
             Option(
                 Text(
+                    f"[{format_token_count(self._max_kv_tokens)}] 🧠 KV-Cache Context Window (`/context window <32k|64k|128k|256k>`)\n"
+                    f"      Engine KV ceiling: {self._max_kv_tokens:,} tok  •  Auto-compaction threshold: {cur_ceiling:,} tok"
+                ),
+                id="kv_window",
+            ),
+            Option(
+                Text(
+                    f"[{self._speculative_mode.upper()}] ⚡ Multi-Token Prediction Speculative Decoding (`/mtp off|adaptive|on`)\n"
+                    f"      {mtp_note}"
+                ),
+                id="mtp_mode",
+            ),
+            Option(
+                Text(
                     f"[{trunc_lbl}] ✂ Tool Output Truncation Cap (`ToolOutputTruncationConfig` / `/truncate`)\n"
-                    "      Protects the 41k context window by truncating oversized single tool outputs"
+                    f"      Protects the {format_token_count(cur_ceiling)} compaction window by truncating oversized single tool outputs"
                 ),
                 id="truncate",
             ),
@@ -1602,11 +1638,25 @@ class GuardrailsModal(ModalScreen[dict[str, Any] | None]):
             self._sandbox_enabled = not self._sandbox_enabled
             self._dirty = True
         elif idx == 1:
+            if self._max_kv_tokens in self._KV_WINDOW_STEPS:
+                k_idx = self._KV_WINDOW_STEPS.index(self._max_kv_tokens)
+                self._max_kv_tokens = self._KV_WINDOW_STEPS[(k_idx + 1) % len(self._KV_WINDOW_STEPS)]
+            else:
+                self._max_kv_tokens = 65_536
+            self._dirty = True
+        elif idx == 2:
+            if self._speculative_mode in VALID_SPECULATIVE_MODES:
+                s_idx = VALID_SPECULATIVE_MODES.index(self._speculative_mode)
+                self._speculative_mode = VALID_SPECULATIVE_MODES[(s_idx + 1) % len(VALID_SPECULATIVE_MODES)]
+            else:
+                self._speculative_mode = "adaptive"
+            self._dirty = True
+        elif idx == 3:
             self._max_tool_output_tokens = self._next_step(
                 self._max_tool_output_tokens, self._TRUNCATE_STEPS
             )
             self._dirty = True
-        elif idx == 2:
+        elif idx == 4:
             preset_cycle: list[str | None] = [None, *[f"preset:{k}" for k in SCHEMA_PRESETS]]
             if self._schema_label in preset_cycle:
                 nxt = preset_cycle[(preset_cycle.index(self._schema_label) + 1) % len(preset_cycle)]
@@ -1619,13 +1669,13 @@ class GuardrailsModal(ModalScreen[dict[str, Any] | None]):
                 key = nxt.split(":", 1)[1]
                 self._schema_json = json.dumps(SCHEMA_PRESETS[key], ensure_ascii=False)
             self._dirty = True
-        elif idx == 3:
+        elif idx == 5:
             self._max_tools = self._next_step(self._max_tools, self._TOOL_BUDGET_STEPS)
             self._dirty = True
-        elif idx == 4:
+        elif idx == 6:
             self._max_tokens = self._next_step(self._max_tokens, self._TOKEN_BUDGET_STEPS)
             self._dirty = True
-        elif idx == 5:
+        elif idx == 7:
             self._max_models = self._next_step(self._max_models, self._MODEL_BUDGET_STEPS)
             self._dirty = True
         else:
@@ -1648,18 +1698,22 @@ class GuardrailsModal(ModalScreen[dict[str, Any] | None]):
         self._max_tokens = None
         self._max_models = None
         self._max_tool_output_tokens = None
+        self._max_kv_tokens = LITERT_MAX_KV_TOKENS
+        self._speculative_mode = "off"
         self._schema_label = None
         self._schema_json = None
         self._dirty = True
         olist = self.query_one("#guardrails-list", OptionList)
         self._refresh_list(keep_index=olist.highlighted or 0)
         self.query_one("#mcp-modal-hint", Static).update(
-            "Cleared truncation, budget caps & structured schema — press Esc or 'r' to apply."
+            "Reset KV window (64k), MTP, truncation, budgets & schema — press Esc or 'r' to apply."
         )
 
     def _build_result(self) -> dict[str, Any]:
         return {
             "sandbox_enabled": self._sandbox_enabled,
+            "max_kv_tokens": self._max_kv_tokens,
+            "speculative_mode": self._speculative_mode,
             "max_tool_output_tokens": self._max_tool_output_tokens,
             "max_tools": self._max_tools,
             "max_tokens": self._max_tokens,
@@ -2465,6 +2519,11 @@ class GemmaTuiApp(App[None]):
         model_path: str = DEFAULT_MODEL_PATH,
         backend: str = "gpu",
         speculative: bool = False,
+        speculative_mode: str | None = None,
+        max_kv_tokens: int = LITERT_MAX_KV_TOKENS,
+        cache_dir: str | None = None,
+        vision_backend: str | None = None,
+        dispatch_lib_dir: str | None = None,
         auto_approve_commands: bool = False,
         auto_approve_edits: bool = False,
         collapse_thoughts: bool = False,
@@ -2491,9 +2550,17 @@ class GemmaTuiApp(App[None]):
     ) -> None:
         super().__init__()
         self.workspace = os.path.abspath(os.path.expanduser(workspace))
-        self.model_path = os.path.expanduser(model_path)
-        self.backend = backend
-        self.speculative = speculative
+        self.model_path = resolve_model_reference(model_path)
+        self.backend = backend.strip().lower()
+        self.speculative_mode = normalize_speculative_mode(
+            speculative_mode if speculative_mode is not None else speculative
+        )
+        self.max_kv_tokens, _, self._compaction_ceiling = compute_litert_context_limits(max_kv_tokens)
+        self.cache_dir = os.path.abspath(os.path.expanduser(cache_dir)) if cache_dir else None
+        self.vision_backend = vision_backend.strip().lower() if vision_backend else None
+        self.dispatch_lib_dir = (
+            os.path.abspath(os.path.expanduser(dispatch_lib_dir)) if dispatch_lib_dir else None
+        )
         self.auto_approve_commands = auto_approve_commands
         self.auto_approve_edits = auto_approve_edits
         self.collapse_thoughts = collapse_thoughts
@@ -2551,6 +2618,13 @@ class GemmaTuiApp(App[None]):
                 schema_spec, self.workspace
             )
         self.modality_info = inspect_litert_modalities(self.model_path)
+        self.accelerator_status: AcceleratorStatus = inspect_litert_accelerator(
+            self.backend,
+            self.model_path,
+            self.modality_info,
+            speculative_mode=self.speculative_mode,
+            explicit_dispatch_dir=self.dispatch_lib_dir,
+        )
 
         self.session_store = SessionStore(state_dir)
         self.conversation_id = resume_conversation_id or uuid.uuid4().hex
@@ -2620,10 +2694,12 @@ class GemmaTuiApp(App[None]):
             if not self.trigger_controller.paused
             else "triggers paused"
         )
+        mdl_label = format_model_display_name(self.model_path)
+        mtp_tag = f"  •  ⚡ MTP:{self.speculative_mode}" if self.speculative_mode != "off" else ""
         return (
-            f"Gemma 4 26B A4B  •  LiteRT-LM ({self.backend.upper()})  •  Antigravity Local Harness\n"
+            f"{mdl_label}  •  LiteRT-LM [{self.accelerator_status.display_name}]{mtp_tag}  •  LocalGravity\n"
             f"Workspace: {short_ws}  •  {active_subs} subagents{hybrid_tag}  •  {trig_note}  •  {skills_note}  •  {active_mcps}/{len(mcp_entries)} MCP\n"
-            "Shortcuts:  F1 Guide  |  Ctrl+F Guardrails  |  Ctrl+Y Triggers  |  Ctrl+B Agents  |  Ctrl+G MCP  |  Ctrl+S Skills  |  /help"
+            "Shortcuts:  F1 Guide  |  Ctrl+F Guardrails  |  Ctrl+Y Triggers  |  Ctrl+B Agents  |  Ctrl+G MCP  |  Ctrl+S Skills  |  /model  |  /help"
         )
 
     def _format_right_status(self) -> str:
@@ -2636,7 +2712,11 @@ class GemmaTuiApp(App[None]):
         if self._agent and self._agent._conversation:
             conv = self._agent.conversation
             turns_str = f"Turns: {conv.turn_count}"
-            snap = read_litert_context_snapshot(self._agent)
+            snap = read_litert_context_snapshot(
+                self._agent,
+                compaction_ceiling=self._compaction_ceiling,
+                max_kv_tokens=self.max_kv_tokens,
+            )
             if snap.kv_tokens > 0:
                 pct = snap.compaction_pct
                 warn = "🔥 " if pct >= 85.0 else ("⚠ " if pct >= 70.0 else "")
@@ -2648,6 +2728,7 @@ class GemmaTuiApp(App[None]):
                 u = conv.total_usage
                 if u and u.total_token_count:
                     tok_badge = f"  │  Tok: {format_token_count(u.total_token_count)}"
+        mtp_badge = f"  │  ⚡ MTP:{self.speculative_mode}" if self.speculative_mode != "off" else ""
         if not self.sandbox_enabled:
             sb_badge = "  │  Sandbox: OFF"
         elif self._sandbox_status is not None and self._sandbox_status.available:
@@ -2674,7 +2755,7 @@ class GemmaTuiApp(App[None]):
         verify_badge = "  │  Verify: On" if self.verify_command else ""
         return (
             f"Session: {short_id}  │  Edits: {diff_mode}  │  Cmds: {cmd_mode}"
-            f"{sb_badge}{schema_badge}{budget_badge}{subs_badge}{hybrid_badge}{mcp_badge}{trig_badge}{verify_badge}"
+            f"{sb_badge}{mtp_badge}{schema_badge}{budget_badge}{subs_badge}{hybrid_badge}{mcp_badge}{trig_badge}{verify_badge}"
             f"  │  WS: {short_ws}{tok_badge}  │  {turns_str}"
         )
 
@@ -3091,11 +3172,28 @@ class GemmaTuiApp(App[None]):
             "PATH": f"{venv_bin}:/opt/homebrew/bin:{os.environ.get('PATH', '')}"
         }
 
-        cfg = LiteRTAgentConfig(
+        self.modality_info = inspect_litert_modalities(self.model_path)
+        self.accelerator_status = inspect_litert_accelerator(
+            self.backend,
+            self.model_path,
+            self.modality_info,
+            speculative_mode=self.speculative_mode,
+            explicit_dispatch_dir=self.dispatch_lib_dir,
+        )
+        effective_spec_mode = (
+            self.speculative_mode if self.modality_info.supports_speculative_decoding else "off"
+        )
+        preflight_warnings = [*self.accelerator_status.warnings, *mcp_warnings]
+
+        cfg = ScalableLiteRTAgentConfig(
             model_path=self.model_path,
             backend=self.backend,
+            cache_dir=self.cache_dir,
+            vision_backend=self.vision_backend,
             audio_backend=self.modality_info.audio_backend if self.modality_info.audio else None,
-            enable_speculative_decoding=self.speculative,
+            max_kv_cache_tokens=self.max_kv_tokens,
+            speculative_mode=effective_spec_mode,
+            dispatch_lib_dir=self.dispatch_lib_dir,
             workspaces=allowed_roots,
             app_data_dir=app_data_path,
             skills_paths=skill_dirs,
@@ -3119,7 +3217,7 @@ class GemmaTuiApp(App[None]):
                 TuiInteractionHook(ref),
             ],
         )
-        return cfg, mcp_warnings
+        return cfg, preflight_warnings
 
     async def _restore_history_widgets(self, steps: list[types.Step]) -> int:
         """Rebuilds visual transcript cards from restored `Conversation.history` steps."""
@@ -3173,14 +3271,17 @@ class GemmaTuiApp(App[None]):
         self._agent_ready.clear()
         self._boot_error = None
         action_verb = "Resuming" if self._resuming_existing else "Loading"
+        mdl_short = format_model_display_name(self.model_path)
         self._set_status(
-            f"⚡ {action_verb} Gemma 4 26B ({self.conversation_id[:8]}) on {self.backend.upper()}..."
+            f"⚡ {action_verb} {mdl_short} ({self.conversation_id[:8]}) on {self.accelerator_status.short_tag}..."
         )
         await asyncio.sleep(0.05)
         try:
             config, mcp_warnings = await self._build_agent_config()
             for w in mcp_warnings:
                 self.post_system_notice(f"⚠ {w}")
+            if self.accelerator_status.jit_compile_hint and self.accelerator_status.ready:
+                self.post_system_notice(f"⚙ {self.accelerator_status.jit_compile_hint}")
             try:
                 self.query_one("#welcome-card", Static).update(self._welcome_text())
             except NoMatches:
@@ -3344,15 +3445,16 @@ class GemmaTuiApp(App[None]):
                 widget._token_record = rec
 
         already_warned = bool(widget and widget._heavy_warned)
-        if is_heavy and not already_warned and not self.max_tool_output_tokens:
-            if widget is not None:
-                widget._heavy_warned = True
-            pct_of_window = (token_count / LITERT_COMPACTION_CEILING) * 100.0
-            self.post_system_notice(
-                f"⚠ Large tool output: `{label_summary}` injected +{format_token_count(token_count)} tokens "
-                f"({pct_of_window:.0f}% of the 41.0k compaction window). "
-                "Tip: run `/truncate 4000` (or `/context`) to cap oversized tool outputs."
-            )
+        if already_warned or self.max_tool_output_tokens or not is_heavy:
+            return
+        if widget is not None:
+            widget._heavy_warned = True
+        pct_of_window = (token_count / self._compaction_ceiling) * 100.0
+        self.post_system_notice(
+            f"⚠ Large tool output: `{label_summary}` injected +{format_token_count(token_count)} tokens "
+            f"({pct_of_window:.0f}% of the {format_token_count(self._compaction_ceiling)} compaction window). "
+            "Tip: run `/truncate 4000` (or `/context window 128k`) to manage large outputs."
+        )
 
     def _apply_exact_litert_to_widget(
         self,
@@ -3473,8 +3575,11 @@ class GemmaTuiApp(App[None]):
             self.post_system_notice(
                 "Quick Reference (press F1, `/manual`, or `/help <topic>` for the full User Guide):\n"
                 "  /manual | /help <topic>  Open interactive Markdown User Guide (`F1`, e.g. `/help hooks`, `/help mcp`)\n"
-                "  /guardrails              Open Sandbox, Truncation, Budget & Schema manager (Ctrl+F)\n"
-                "  /context | /usage        Show exact C++ KV-cache context gauge & largest tool calls\n"
+                "  /guardrails              Open Sandbox, KV Window, MTP, Truncation, Budget & Schema (Ctrl+F)\n"
+                "  /context [window 128k]   Show exact C++ KV-cache gauge or resize KV window (32k/64k/128k/256k)\n"
+                "  /model [alias] [backend] List imported `.litertlm` models or hot-switch model & backend\n"
+                "  /backend [gpu|npu|cpu]   Inspect accelerator status (Metal, TensorRT-RTX, Core AI, OpenVINO) or switch\n"
+                "  /mtp [off|adaptive|on]   Toggle Multi-Token Prediction (MTP) speculative decoding\n"
                 "  /truncate [max_tok|off]  Cap single tool outputs via `ToolOutputTruncationConfig` (e.g. `/truncate 4k`)\n"
                 "  /sandbox [on|off|status] View OS `exebox` SandboxStatus or toggle command sandboxing\n"
                 "  /budget [tokens|tools N] Set `BudgetConfig` caps (`/budget off` clears)\n"
@@ -3513,7 +3618,23 @@ class GemmaTuiApp(App[None]):
             return True
 
         if cmd in ("/budget", "/usage", "/context"):
+            if cmd == "/context" and arg.strip().lower().startswith("window"):
+                rest_win = arg.strip()[len("window") :].strip()
+                await self._handle_context_window_command(rest_win)
+                return True
             await self._handle_budget_command(arg, usage_only=(cmd in ("/usage", "/context")))
+            return True
+
+        if cmd in ("/mtp", "/speculative"):
+            await self._handle_mtp_command(arg)
+            return True
+
+        if cmd in ("/backend", "/accelerator"):
+            await self._handle_backend_command(arg)
+            return True
+
+        if cmd in ("/model", "/models"):
+            await self._handle_model_command(arg)
             return True
 
         if cmd == "/truncate":
@@ -4172,13 +4293,26 @@ class GemmaTuiApp(App[None]):
         if self._turn_running:
             self.post_system_notice("Finish or cancel the active turn (Esc) before updating guardrails.")
             return
-        ctx_snap = read_litert_context_snapshot(self._agent)
-        mod_summary = f"vision={'ON' if self.modality_info.vision else 'OFF'}, audio={'ON' if self.modality_info.audio else 'OFF'}"
+        ctx_snap = read_litert_context_snapshot(
+            self._agent,
+            compaction_ceiling=self._compaction_ceiling,
+            max_kv_tokens=self.max_kv_tokens,
+        )
+        mod_summary = (
+            f"{self.accelerator_status.display_name}, "
+            f"vision={'ON' if self.modality_info.vision else 'OFF'}, "
+            f"audio={'ON' if self.modality_info.audio else 'OFF'}, "
+            f"MTP={'YES' if self.modality_info.supports_speculative_decoding else 'NO'}"
+        )
 
         def _on_close(res: dict[str, Any] | None) -> None:
             if not res:
                 return
             self.sandbox_enabled = bool(res["sandbox_enabled"])
+            self.max_kv_tokens, _, self._compaction_ceiling = compute_litert_context_limits(
+                int(res["max_kv_tokens"])
+            )
+            self.speculative_mode = normalize_speculative_mode(res["speculative_mode"])
             self.max_tool_output_tokens = res["max_tool_output_tokens"]
             self.budget_settings.max_tool_calls = res["max_tools"]
             self.budget_settings.max_total_tokens = res["max_tokens"]
@@ -4186,7 +4320,9 @@ class GemmaTuiApp(App[None]):
             self.response_schema_label = res["schema_label"]
             self.response_schema_json = res["schema_json"]
             asyncio.create_task(
-                self._reconnect_preserving_session("Applying Sandbox, Truncation, Budget & Schema settings...")
+                self._reconnect_preserving_session(
+                    "Applying Sandbox, KV Window, MTP, Truncation, Budget & Schema settings..."
+                )
             )
 
         self.push_screen(
@@ -4195,12 +4331,169 @@ class GemmaTuiApp(App[None]):
                 sandbox_status=self._sandbox_status,
                 budget=self.budget_settings,
                 max_tool_output_tokens=self.max_tool_output_tokens,
+                max_kv_tokens=self.max_kv_tokens,
+                speculative_mode=self.speculative_mode,
+                supports_mtp=self.modality_info.supports_speculative_decoding,
                 schema_label=self.response_schema_label,
                 schema_json=self.response_schema_json,
                 ctx_snapshot=ctx_snap,
                 modality_summary=mod_summary,
             ),
             callback=_on_close,
+        )
+
+    async def _handle_context_window_command(self, arg: str) -> None:
+        trimmed = arg.strip().lower()
+        if not trimmed or trimmed == "status":
+            self.post_system_notice(
+                f"🧠 Active KV-cache context window: {self.max_kv_tokens:,} tok "
+                f"(auto-compaction threshold: {self._compaction_ceiling:,} tok). "
+                "Use `/context window <32k|64k|128k|256k>` to resize."
+            )
+            return
+        presets = {"16k": 16_384, "32k": 32_768, "64k": 65_536, "128k": 131_072, "256k": 262_144}
+        try:
+            target_kv = presets[trimmed] if trimmed in presets else parse_positive_int(trimmed)
+        except ValueError as exc:
+            self.post_system_notice(str(exc))
+            return
+        if target_kv < 4_096 or target_kv > 262_144:
+            self.post_system_notice("Context window must be between 4,096 (`4k`) and 262,144 (`256k`) tokens.")
+            return
+        self.max_kv_tokens, _, self._compaction_ceiling = compute_litert_context_limits(target_kv)
+        await self._reconnect_preserving_session(
+            f"Resized LiteRT KV-cache window to {self.max_kv_tokens:,} tok "
+            f"(compaction threshold: {self._compaction_ceiling:,} tok)."
+        )
+
+    async def _handle_mtp_command(self, arg: str) -> None:
+        trimmed = arg.strip().lower()
+        if not trimmed or trimmed == "status":
+            sup = "YES" if self.modality_info.supports_speculative_decoding else "NO"
+            self.post_system_notice(
+                f"⚡ Multi-Token Prediction (MTP) speculative decoding: `{self.speculative_mode}`  "
+                f"(checkpoint MTP drafter support: {sup}). "
+                "Usage: `/mtp off`, `/mtp adaptive` (recommended), or `/mtp on`."
+            )
+            return
+        if trimmed == "toggle":
+            nxt = "adaptive" if self.speculative_mode == "off" else "off"
+        else:
+            try:
+                nxt = normalize_speculative_mode(trimmed)
+            except ValueError as exc:
+                self.post_system_notice(str(exc))
+                return
+        self.speculative_mode = nxt
+        await self._reconnect_preserving_session(
+            f"Set Multi-Token Prediction (MTP) speculative decoding mode to `{self.speculative_mode}`."
+        )
+
+    async def _handle_backend_command(self, arg: str) -> None:
+        trimmed = arg.strip().lower()
+        if not trimmed or trimmed == "status":
+            acc = inspect_litert_accelerator(
+                self.backend,
+                self.model_path,
+                self.modality_info,
+                speculative_mode=self.speculative_mode,
+                explicit_dispatch_dir=self.dispatch_lib_dir,
+            )
+            lines = [
+                f"⚙ Active Accelerator: `{acc.display_name}` (`--backend {acc.backend}`, ready={acc.ready})",
+                f"  Model: `{format_model_display_name(self.model_path)}`  •  "
+                f"Supported text backends: {', '.join(self.modality_info.text_backends)}  •  "
+                f"MTP drafter: {'YES' if self.modality_info.supports_speculative_decoding else 'NO'}",
+            ]
+            if acc.dispatch_lib_dir:
+                lines.append(f"  NPU dispatch library: {acc.dispatch_lib_dir}")
+            for w in acc.warnings:
+                lines.append(f"  ⚠ {w}")
+            lines.append("  Switch anytime with `/backend gpu` (Metal/WebGPU), `/backend npu` (TensorRT-RTX / Core AI / OpenVINO), or `/backend cpu`.")
+            self.post_system_notice("\n".join(lines))
+            return
+
+        if trimmed not in ("gpu", "npu", "cpu"):
+            self.post_system_notice("Usage: `/backend [status|gpu|npu|cpu]`")
+            return
+        check = inspect_litert_accelerator(
+            trimmed,
+            self.model_path,
+            self.modality_info,
+            speculative_mode=self.speculative_mode,
+            explicit_dispatch_dir=self.dispatch_lib_dir,
+        )
+        if trimmed == "npu" and not check.ready:
+            warn_txt = "\n".join(f"  • {w}" for w in check.warnings)
+            self.post_system_notice(
+                f"⚠ Cannot switch to `--backend npu` ({check.display_name}) yet:\n{warn_txt}"
+            )
+            return
+        self.backend = trimmed
+        await self._reconnect_preserving_session(
+            f"Switching LiteRT hardware backend to `{check.display_name}` (`{trimmed}`)..."
+        )
+
+    async def _handle_model_command(self, arg: str) -> None:
+        trimmed = arg.strip()
+        if not trimmed or trimmed.lower() == "list":
+            discovered = discover_local_litert_models()
+            lines = ["📦 Local LiteRT-LM Checkpoints (`~/.litert-lm/models/`):"]
+            if not discovered:
+                lines.append("  (none discovered under ~/.litert-lm/models)")
+            for m in discovered:
+                active = "  ◀ ACTIVE" if os.path.abspath(m.path) == os.path.abspath(self.model_path) else ""
+                bes = "/".join(b.upper() for b in m.info.text_backends)
+                mods = ["text"]
+                if m.info.vision:
+                    mods.append("vision")
+                if m.info.audio:
+                    mods.append("audio")
+                mtp_lbl = "MTP:YES" if m.info.supports_speculative_decoding else "MTP:NO"
+                lines.append(
+                    f"  • {m.alias:<16} {m.size_gb:5.1f} GiB  [{bes}]  ({'+'.join(mods)}, {mtp_lbl}){active}"
+                )
+            lines.extend([
+                "💡 Import Desktop Accelerator Checkpoints (`litert-lm import`):",
+                "  • Unified 26B (Metal + TensorRT-RTX + MTP):  `litert-lm import --from-huggingface-repo=litert-community/gemma-4-26B-A4B-it-litert-lm gemma-4-26B-A4B-it.litertlm gemma4-26b-unified`",
+                "  • 256K GPU 26B (Metal/WebGPU + MTP):         `litert-lm import --from-huggingface-repo=litert-community/gemma-4-26B-A4B-it-litert-lm gemma-4-26B-A4B-it-gpu.litertlm gemma4-26b-gpu`",
+                "  • Apple Core AI E2B (ANE macOS 27+ + Audio): `litert-lm import --from-huggingface-repo=litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it_coreai_4k_32k.litertlm gemma4-e2b-coreai`",
+                "  Switch live with: `/model <alias_or_path> [gpu|npu|cpu]`",
+            ])
+            self.post_system_notice("\n".join(lines))
+            return
+
+        tokens = shlex.split(trimmed)
+        raw_ref = tokens[0]
+        opt_backend = tokens[1].lower() if len(tokens) > 1 else None
+        if opt_backend and opt_backend not in ("gpu", "npu", "cpu"):
+            self.post_system_notice("Usage: `/model <alias_or_path> [gpu|npu|cpu]`")
+            return
+        resolved_path = resolve_model_reference(raw_ref)
+        if not os.path.isfile(resolved_path):
+            self.post_system_notice(
+                f"Model checkpoint not found: `{raw_ref}` (looked at `{resolved_path}`). Run `/model` to see imported aliases."
+            )
+            return
+        new_info = inspect_litert_modalities(resolved_path)
+        target_be = opt_backend or self.backend
+        check = inspect_litert_accelerator(
+            target_be,
+            resolved_path,
+            new_info,
+            speculative_mode=self.speculative_mode,
+            explicit_dispatch_dir=self.dispatch_lib_dir,
+        )
+        if target_be == "npu" and not check.ready:
+            warn_txt = "\n".join(f"  • {w}" for w in check.warnings)
+            self.post_system_notice(
+                f"⚠ Cannot load `{format_model_display_name(resolved_path)}` on `--backend npu` yet:\n{warn_txt}"
+            )
+            return
+        self.model_path = resolved_path
+        self.backend = target_be
+        await self._reconnect_preserving_session(
+            f"Switching active model to `{format_model_display_name(resolved_path)}` on `{check.display_name}`..."
         )
 
     async def _handle_truncate_command(self, arg: str) -> None:
@@ -4257,20 +4550,27 @@ class GemmaTuiApp(App[None]):
 
     async def _handle_budget_command(self, arg: str, *, usage_only: bool = False) -> None:
         if usage_only or not arg or arg.strip().lower() == "status":
-            snap = read_litert_context_snapshot(self._agent)
+            snap = read_litert_context_snapshot(
+                self._agent,
+                compaction_ceiling=self._compaction_ceiling,
+                max_kv_tokens=self.max_kv_tokens,
+            )
             bar = render_context_bar(snap.compaction_pct)
             trunc_str = (
                 f"{self.max_tool_output_tokens:,} tok"
                 if self.max_tool_output_tokens
                 else "off (`/truncate <4k|8k>`)"
             )
+            mtp_str = (
+                f"{self.speculative_mode} (supported={'YES' if self.modality_info.supports_speculative_decoding else 'NO'})"
+            )
             lines = [
-                "📊 Context Window (Exact LiteRT C++ KV-Cache):",
+                f"📊 Context Window — {format_model_display_name(self.model_path)} on {self.accelerator_status.display_name}:",
                 f"  [{bar}]  {snap.kv_tokens:,} / {snap.compaction_ceiling:,} tok "
                 f"({snap.compaction_pct:.1f}% of compaction window • {snap.max_kv_tokens:,} max KV ceiling)",
                 f"  Headroom before compaction: {snap.headroom_tokens:,} tok  •  Peak KV: {snap.peak_kv_tokens:,} tok  "
                 f"•  Last step: +{snap.last_delta_tokens:,} tok  •  Model steps: {snap.model_steps}",
-                f"  Tool truncation cap: {trunc_str}  •  Active BudgetConfig: {self.budget_settings.summary_str()}",
+                f"  MTP speculative: {mtp_str}  •  Tool truncation: {trunc_str}  •  BudgetConfig: {self.budget_settings.summary_str()}",
             ]
             if self._tool_token_ledger:
                 top_calls = sorted(self._tool_token_ledger, key=lambda r: r.tokens, reverse=True)[:5]
@@ -5061,20 +5361,48 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Directory for persisted sessions (default: {DEFAULT_STATE_DIR}).",
     )
     parser.add_argument(
+        "--model",
         "--model-path",
+        dest="model_path",
         default=DEFAULT_MODEL_PATH,
-        help=f"Path to .litertlm checkpoint (default: {DEFAULT_MODEL_PATH}).",
+        help="Model alias under ~/.litert-lm/models/ (e.g. 'gemma4-26b') or path to a .litertlm file.",
     )
     parser.add_argument(
         "--backend",
         choices=["gpu", "cpu", "npu"],
         default="gpu",
-        help="Hardware acceleration backend (default: gpu / Metal on Apple Silicon).",
+        help="Hardware backend: 'gpu' (Apple Metal / WebGPU), 'npu' (TensorRT-RTX / Apple Core AI / OpenVINO), or 'cpu'.",
     )
     parser.add_argument(
         "--speculative",
         action="store_true",
-        help="Enable multi-token speculative decoding.",
+        help="Enable Multi-Token Prediction (MTP) speculative decoding in adaptive mode.",
+    )
+    parser.add_argument(
+        "--speculative-mode",
+        choices=["off", "adaptive", "on"],
+        help="Explicit MTP speculative decoding mode ('off', 'adaptive', or 'on').",
+    )
+    parser.add_argument(
+        "--context-window",
+        default="64k",
+        metavar="TOKENS",
+        help="LiteRT KV-cache context window capacity (e.g. '32k', '64k', '128k', '256k'; default: 64k).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        metavar="DIR",
+        help="Directory for compiled engine / shader caches (Metal, TensorRT-RTX, Core AI).",
+    )
+    parser.add_argument(
+        "--vision-backend",
+        choices=["gpu", "cpu", "npu"],
+        help="Override backend for the vision encoder (default: auto-detected from ModelInfo).",
+    )
+    parser.add_argument(
+        "--dispatch-lib-dir",
+        metavar="DIR",
+        help="Optional explicit LiteRT NPU vendor dispatch library directory.",
     )
     parser.add_argument(
         "--allow-commands",
@@ -5219,17 +5547,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
-    model_path = os.path.expanduser(args.model_path)
+    model_path = resolve_model_reference(args.model_path)
     if not os.path.exists(model_path):
         print(
             f"Error: Model checkpoint not found at {model_path}\n"
-            "Import it first with:\n"
+            "Import a Gemma 4 checkpoint first with:\n"
             "  .venv/bin/litert-lm import \\\n"
             "    --from-huggingface-repo=litert-community/gemma-4-26B-A4B-it-litert-lm \\\n"
-            "    gemma-4-26B-A4B-it-gpu.litertlm gemma4-26b",
+            "    gemma-4-26B-A4B-it.litertlm gemma4-26b",
             file=sys.stderr,
         )
         raise SystemExit(1)
+
+    ctx_presets = {"16k": 16_384, "32k": 32_768, "64k": 65_536, "128k": 131_072, "256k": 262_144}
+    raw_cw = str(args.context_window).strip().lower()
+    max_kv_tokens = ctx_presets[raw_cw] if raw_cw in ctx_presets else parse_positive_int(raw_cw)
+    spec_mode = args.speculative_mode if args.speculative_mode else ("adaptive" if args.speculative else "off")
 
     store = SessionStore(args.state_dir)
     resume_id: str | None = None
@@ -5260,6 +5593,11 @@ def main() -> None:
         model_path=model_path,
         backend=args.backend,
         speculative=args.speculative,
+        speculative_mode=spec_mode,
+        max_kv_tokens=max_kv_tokens,
+        cache_dir=args.cache_dir,
+        vision_backend=args.vision_backend,
+        dispatch_lib_dir=args.dispatch_lib_dir,
         auto_approve_commands=args.allow_commands,
         auto_approve_edits=args.allow_edits,
         collapse_thoughts=args.collapse_thoughts,

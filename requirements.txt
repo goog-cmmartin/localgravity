@@ -19,9 +19,9 @@ idna==3.20
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 linkify-it-py==2.2.0
-litert-lm==0.20.0
-litert-lm-api==0.20.0
-litert-lm-builder==0.20.0
+litert-lm==0.20.1
+litert-lm-api==0.20.1
+litert-lm-builder==0.20.1
 markdown-it-py==4.3.0
 mcp==2.3.0
 mcp-types==2.3.0

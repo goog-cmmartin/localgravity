@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import importlib
 import json
 import mimetypes
 import os
 import pathlib
+import platform
+import sys
+import threading
 from typing import Any
 
-from google.antigravity import from_bytes, types
+import pydantic
+from google.antigravity import LiteRTAgentConfig, from_bytes, types
 
 # Built-in JSON Schema presets for `/schema preset <name>` and GuardrailsModal
 SCHEMA_PRESETS: dict[str, dict[str, Any]] = {
@@ -121,17 +126,114 @@ BUDGET_STOP_REASONS = frozenset({
 })
 
 
+LITERT_MODELS_ROOT = os.path.expanduser("~/.litert-lm/models")
+
+
 @dataclass(frozen=True)
 class LiteRTModalityInfo:
-    """Hardware modality capabilities inspected from a `.litertlm` checkpoint."""
+    """Hardware modality, MTP, and backend capabilities inspected from a `.litertlm` checkpoint."""
 
     vision: bool = True
     audio: bool = False
     audio_backend: str | None = None
+    vision_backend: str | None = None
+    text_backends: tuple[str, ...] = ("gpu",)
+    supports_speculative_decoding: bool = False
+    supports_thinking: bool = True
+    supports_function_calling: bool = True
+    is_dynamic_context: bool = True
+    max_context_tokens: int = 8192
+    min_runtime_version: str | None = None
+    max_vision_token_budget: int = 280
+
+
+@dataclass(frozen=True)
+class DiscoveredLiteRTModel:
+    """Metadata for a locally imported `~/.litert-lm/models/<alias>/model.litertlm` checkpoint."""
+
+    alias: str
+    path: str
+    size_gb: float
+    info: LiteRTModalityInfo
+
+
+@dataclass(frozen=True)
+class AcceleratorStatus:
+    """Preflight readiness and vendor dispatch info for CPU / GPU / NPU desktop accelerators."""
+
+    backend: str
+    short_tag: str
+    display_name: str
+    dispatch_lib_dir: str | None = None
+    vendor_package: str | None = None
+    ready: bool = True
+    warnings: list[str] = field(default_factory=list)
+    jit_compile_hint: str | None = None
+
+
+def resolve_model_reference(
+    raw_ref: str,
+    *,
+    models_root: str = LITERT_MODELS_ROOT,
+) -> str:
+    """Resolves either a `.litertlm` path or an imported `litert-lm` alias (e.g. `gemma4-26b`)."""
+    cleaned = raw_ref.strip()
+    expanded = os.path.expanduser(cleaned)
+    if os.path.isfile(expanded):
+        return os.path.abspath(expanded)
+    if os.path.isdir(expanded):
+        cand_in_dir = os.path.join(expanded, "model.litertlm")
+        if os.path.isfile(cand_in_dir):
+            return os.path.abspath(cand_in_dir)
+    if "/" not in cleaned and "\\" not in cleaned and not cleaned.endswith(".litertlm"):
+        alias_cand = os.path.join(os.path.expanduser(models_root), cleaned, "model.litertlm")
+        if os.path.isfile(alias_cand):
+            return os.path.abspath(alias_cand)
+    return expanded
+
+
+def format_model_display_name(model_path: str) -> str:
+    """Returns a concise human-readable model label from a `.litertlm` path."""
+    p = pathlib.Path(os.path.expanduser(model_path))
+    if p.name == "model.litertlm" and p.parent.name:
+        return p.parent.name
+    return p.stem if p.suffix == ".litertlm" else p.name
+
+
+def discover_local_litert_models(
+    models_root: str = LITERT_MODELS_ROOT,
+) -> list[DiscoveredLiteRTModel]:
+    """Discovers locally imported `.litertlm` models under `~/.litert-lm/models/`."""
+    root = pathlib.Path(os.path.expanduser(models_root))
+    if not root.is_dir():
+        return []
+    found: list[DiscoveredLiteRTModel] = []
+    for sub in sorted(root.iterdir()):
+        if not sub.is_dir():
+            continue
+        model_file = sub / "model.litertlm"
+        if not model_file.is_file():
+            litert_files = sorted(sub.glob("*.litertlm"))
+            if not litert_files:
+                continue
+            model_file = litert_files[0]
+        try:
+            size_gb = model_file.stat().st_size / (1024**3)
+        except OSError:
+            size_gb = 0.0
+        found.append(
+            DiscoveredLiteRTModel(
+                alias=sub.name,
+                path=str(model_file.resolve()),
+                size_gb=size_gb,
+                info=inspect_litert_modalities(str(model_file)),
+            )
+        )
+    return found
 
 
 def inspect_litert_modalities(model_path: str) -> LiteRTModalityInfo:
-    """Inspects `litert_lm.ModelInfo` to detect on-device vision and audio encoders."""
+    """Inspects `litert_lm.ModelInfo` for modalities, supported backends, and MTP drafter support."""
     expanded = os.path.expanduser(model_path)
     if not os.path.isfile(expanded):
         return LiteRTModalityInfo()
@@ -144,31 +246,259 @@ def inspect_litert_modalities(model_path: str) -> LiteRTModalityInfo:
             mods = getattr(info, "input_modalities", None)
             has_vision = bool(getattr(mods, "vision", False))
             has_audio = bool(getattr(mods, "audio", False))
-            audio_be: str | None = None
-            if has_audio and hasattr(info, "supported_backends_for_modality") and hasattr(
-                litert_lm, "LiteRtLmModality"
-            ):
+
+            def _backends_for(mod_attr: str) -> list[str]:
+                if not hasattr(info, "supported_backends_for_modality") or not hasattr(
+                    litert_lm, "LiteRtLmModality"
+                ):
+                    return []
+                mod_enum = getattr(litert_lm.LiteRtLmModality, mod_attr, None)
+                if mod_enum is None:
+                    return []
                 try:
-                    supported = info.supported_backends_for_modality(
-                        litert_lm.LiteRtLmModality.AUDIO
-                    )
-                    if isinstance(supported, list):
-                        norm = [str(b).strip().lower() for b in supported]
-                        if "gpu" in norm:
-                            audio_be = "gpu"
-                        elif "cpu" in norm:
-                            audio_be = "cpu"
+                    raw_list = info.supported_backends_for_modality(mod_enum)
+                    if isinstance(raw_list, list):
+                        return [str(b).strip().lower() for b in raw_list if str(b).strip()]
                 except Exception:
+                    pass
+                return []
+
+            text_bes = tuple(_backends_for("TEXT") or ["gpu"])
+            vision_bes = _backends_for("VISION")
+            audio_bes = _backends_for("AUDIO")
+
+            vision_be: str | None = None
+            if has_vision:
+                vision_be = "gpu" if "gpu" in vision_bes or not vision_bes else vision_bes[0]
+
+            audio_be: str | None = None
+            if has_audio:
+                if "gpu" in audio_bes:
+                    audio_be = "gpu"
+                elif "cpu" in audio_bes or not audio_bes:
                     audio_be = "cpu"
-            elif has_audio:
-                audio_be = "cpu"
+                else:
+                    audio_be = audio_bes[0]
+
+            llm_cap = getattr(info, "llm", None)
+            supports_mtp = False
+            supports_think = True
+            supports_fn = True
+            if llm_cap is not None:
+                try:
+                    fn_mtp = getattr(llm_cap, "has_speculative_decoding_support", None)
+                    supports_mtp = bool(fn_mtp() if callable(fn_mtp) else fn_mtp)
+                except Exception:
+                    supports_mtp = False
+                try:
+                    fn_th = getattr(llm_cap, "supports_thinking", None)
+                    if fn_th is not None:
+                        supports_think = bool(fn_th() if callable(fn_th) else fn_th)
+                except Exception:
+                    pass
+                try:
+                    fn_fc = getattr(llm_cap, "supports_function_calling", None)
+                    if fn_fc is not None:
+                        supports_fn = bool(fn_fc() if callable(fn_fc) else fn_fc)
+                except Exception:
+                    pass
+
+            vis_budget = 280
+            try:
+                vb = int(getattr(info, "max_vision_token_budget", 280) or 280)
+                if vb > 0:
+                    vis_budget = vb
+            except Exception:
+                pass
+
             return LiteRTModalityInfo(
                 vision=has_vision,
                 audio=has_audio,
                 audio_backend=audio_be,
+                vision_backend=vision_be,
+                text_backends=text_bes,
+                supports_speculative_decoding=supports_mtp,
+                supports_thinking=supports_think,
+                supports_function_calling=supports_fn,
+                is_dynamic_context=bool(getattr(info, "is_dynamic_context", True)),
+                max_context_tokens=int(getattr(info, "max_context_tokens", 8192) or 8192),
+                min_runtime_version=getattr(info, "min_runtime_version", None),
+                max_vision_token_budget=vis_budget,
             )
     except Exception:
         return LiteRTModalityInfo()
+
+
+def resolve_npu_dispatch_lib_dir(explicit_dir: str | None = None) -> tuple[str | None, str | None]:
+    """Resolves `(dispatch_lib_dir, vendor_pkg_name)` for Apple Core AI or NVIDIA TensorRT-RTX."""
+    env_or_arg = (explicit_dir or os.environ.get("LITERT_DISPATCH_LIB_DIR", "")).strip()
+    if env_or_arg:
+        expanded = os.path.abspath(os.path.expanduser(env_or_arg))
+        if os.path.isdir(expanded):
+            return expanded, "custom-dispatch"
+
+    candidates: list[str] = []
+    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        candidates.append("ai_edge_litert_sdk_apple_coreai")
+    elif sys.platform in ("linux", "win32"):
+        candidates.append("ai_edge_litert_sdk_nvidia")
+
+    for mod_name in candidates:
+        try:
+            sdk_mod = importlib.import_module(mod_name)
+            getter = getattr(sdk_mod, "get_dispatch_lib_dir", None)
+            if callable(getter):
+                d_path = str(getter() or "").strip()
+                if d_path and os.path.isdir(d_path):
+                    return d_path, mod_name
+        except Exception:
+            continue
+    return None, None
+
+
+def inspect_litert_accelerator(
+    backend: str,
+    model_path: str,
+    modality_info: LiteRTModalityInfo | None = None,
+    *,
+    speculative_mode: str = "off",
+    explicit_dispatch_dir: str | None = None,
+) -> AcceleratorStatus:
+    """Runs non-destructive hardware/OS/checkpoint preflight checks for Desktop LiteRT accelerators."""
+    norm_be = backend.strip().lower()
+    info = modality_info or inspect_litert_modalities(model_path)
+    warnings: list[str] = []
+    spec_norm = speculative_mode.strip().lower()
+
+    if spec_norm in ("on", "adaptive") and not info.supports_speculative_decoding:
+        warnings.append(
+            f"Checkpoint `{format_model_display_name(model_path)}` has no MTP drafter (`Speculative Decoding: NO`). "
+            "Import the v0.21+ unified `gemma-4-26B-A4B-it.litertlm` or `-gpu.litertlm` to unlock MTP speedups."
+        )
+
+    if norm_be == "cpu":
+        return AcceleratorStatus(
+            backend="cpu",
+            short_tag="CPU",
+            display_name="CPU (XNNPACK)",
+            ready=True,
+            warnings=warnings,
+        )
+
+    if norm_be == "gpu":
+        if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+            disp = "Apple Metal (ML Drift)"
+            tag = "METAL"
+        else:
+            disp = "ML Drift GPU (WebGPU)"
+            tag = "GPU"
+        if info.text_backends and "gpu" not in info.text_backends:
+            warnings.append(
+                f"Checkpoint `{os.path.basename(model_path)}` lists text backends {info.text_backends} (not `gpu`); "
+                "consider `--backend npu` if this is an NPU/CoreAI-compiled model."
+            )
+        return AcceleratorStatus(
+            backend="gpu",
+            short_tag=tag,
+            display_name=disp,
+            ready=True,
+            warnings=warnings,
+        )
+
+    # `backend == "npu"` -> Apple Core AI (ANE), NVIDIA TensorRT-RTX, or Intel OpenVINO NPU
+    dispatch_dir, vendor_pkg = resolve_npu_dispatch_lib_dir(explicit_dispatch_dir)
+    is_gpu_only_file = os.path.basename(model_path).endswith("-gpu.litertlm") or (
+        info.text_backends == ("gpu",) and dispatch_dir is None
+    )
+
+    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        mac_ver_str = platform.mac_ver()[0] or ""
+        try:
+            mac_major = int(mac_ver_str.split(".")[0]) if mac_ver_str else 0
+        except ValueError:
+            mac_major = 0
+
+        ready = True
+        if mac_major and mac_major < 27:
+            ready = False
+            warnings.append(
+                f"Apple Core AI (Neural Engine) requires macOS 27+ (detected macOS {mac_ver_str}). "
+                "Use `--backend gpu` (`/backend gpu`) for Apple Metal acceleration on this OS."
+            )
+        if dispatch_dir is None:
+            ready = False
+            warnings.append(
+                "Apple Core AI dispatch package not installed — install `ai-edge-litert-sdk-apple-coreai` "
+                "(or `-nightly`) and load `gemma-4-E2B-it_coreai_4k_32k.litertlm`."
+            )
+        if is_gpu_only_file:
+            warnings.append(
+                f"`{format_model_display_name(model_path)}` is a Metal GPU checkpoint; "
+                "Apple Neural Engine runs Core AI models such as `gemma-4-E2B-it_coreai_4k_32k.litertlm`."
+            )
+        return AcceleratorStatus(
+            backend="npu",
+            short_tag="CORE-AI",
+            display_name="Apple Core AI (Neural Engine)",
+            dispatch_lib_dir=dispatch_dir,
+            vendor_package=vendor_pkg,
+            ready=ready,
+            warnings=warnings,
+            jit_compile_hint=(
+                "First load on Apple Core AI specializes the model for your Apple Silicon ANE (~27–149s) and caches it."
+            ),
+        )
+
+    # Linux / Windows: NVIDIA TensorRT-RTX or Intel OpenVINO NPU
+    if vendor_pkg == "ai_edge_litert_sdk_nvidia":
+        if os.path.basename(model_path).endswith("-gpu.litertlm"):
+            warnings.append(
+                "TensorRT-RTX requires unified `gemma-4-26B-A4B-it.litertlm`, not `-gpu.litertlm`."
+            )
+        return AcceleratorStatus(
+            backend="npu",
+            short_tag="TRT-RTX",
+            display_name="NVIDIA TensorRT-RTX",
+            dispatch_lib_dir=dispatch_dir,
+            vendor_package=vendor_pkg,
+            ready=True,
+            warnings=warnings,
+            jit_compile_hint=(
+                "First load on TensorRT-RTX JIT-compiles engines (~60s) into `litert_nvidia_tensorrt_aot_cache`."
+            ),
+        )
+
+    has_openvino = False
+    try:
+        importlib.import_module("openvino")
+        has_openvino = True
+    except Exception:
+        pass
+
+    if has_openvino:
+        return AcceleratorStatus(
+            backend="npu",
+            short_tag="OPENVINO",
+            display_name="Intel OpenVINO NPU",
+            dispatch_lib_dir=dispatch_dir,
+            vendor_package="openvino",
+            ready=True,
+            warnings=warnings,
+        )
+
+    warnings.append(
+        "No NPU vendor SDK detected for `--backend npu`. Install `ai-edge-litert-sdk-nvidia` "
+        "(NVIDIA TensorRT-RTX) or `litert-lm[intel]` (Intel OpenVINO NPU), or use `--backend gpu`."
+    )
+    return AcceleratorStatus(
+        backend="npu",
+        short_tag="NPU",
+        display_name="LiteRT NPU Accelerator",
+        dispatch_lib_dir=dispatch_dir,
+        vendor_package=vendor_pkg,
+        ready=bool(dispatch_dir),
+        warnings=warnings,
+    )
 
 
 @dataclass
@@ -465,8 +795,142 @@ def build_local_litert_payload(
 LITERT_COMPACTION_CEILING = 40_960  # 65,536 max KV - 16,384 max output - 8,192 buffer
 LITERT_MAX_KV_TOKENS = 65_536
 HEAVY_TOOL_TOKEN_THRESHOLD = 3_000  # Flag individual tool outputs >= 3k tokens
+VALID_SPECULATIVE_MODES: tuple[str, ...] = ("off", "adaptive", "on")
 
 _LITERT_TELEMETRY_SHIM_INSTALLED = False
+_LITERT_ACCELERATOR_SHIM_INSTALLED = False
+_ENGINE_LAUNCH_TLS = threading.local()
+
+
+def normalize_speculative_mode(mode: str | bool | None) -> str:
+    """Normalizes boolean or string speculative decoding flags to `'off' | 'adaptive' | 'on'`."""
+    if mode is True:
+        return "adaptive"
+    if not mode:
+        return "off"
+    cleaned = str(mode).strip().lower()
+    if cleaned in ("1", "true", "yes", "enable", "enabled", "auto", "adaptive", "mtp"):
+        return "adaptive" if cleaned in ("1", "true", "yes", "enable", "enabled", "auto", "adaptive", "mtp") and cleaned != "on" else "on"
+    if cleaned == "on":
+        return "on"
+    if cleaned in ("0", "false", "no", "off", "disable", "disabled", "none"):
+        return "off"
+    raise ValueError(f"Invalid speculative mode '{mode}'. Expected `off`, `adaptive`, or `on`.")
+
+
+def compute_litert_context_limits(max_kv_tokens: int = LITERT_MAX_KV_TOKENS) -> tuple[int, int, int]:
+    """Computes `(max_kv_tokens, max_output_tokens, compaction_ceiling)` for 16k–256k windows."""
+    kv = max(4_096, int(max_kv_tokens))
+    max_out = min(16_384, max(2_048, kv // 4))
+    safety_buf = min(8_192, max(1_024, kv // 8))
+    ceiling = max(1_024, kv - max_out - safety_buf)
+    return kv, max_out, ceiling
+
+
+def install_litert_engine_accelerator_shim() -> None:
+    """Bridges `SpeculativeDecodingMode.ADAPTIVE` and Apple Core AI / TensorRT-RTX `litert_dispatch_lib_dir`
+    into `litert_lm` when invoked via `google-antigravity`'s `LiteRTConnectionStrategy`.
+    """
+    global _LITERT_ACCELERATOR_SHIM_INSTALLED
+    if _LITERT_ACCELERATOR_SHIM_INSTALLED:
+        return
+    try:
+        import litert_lm  # type: ignore[import-error]
+        from litert_lm import interfaces as lm_interfaces  # type: ignore[import-error]
+    except Exception:
+        return
+
+    orig_npu_post_init = lm_interfaces.NPU.__post_init__
+    orig_engine_init = litert_lm.Engine.__init__
+
+    def _patched_npu_post_init(self: Any) -> None:
+        if getattr(self, "litert_dispatch_lib_dir", None) is None:
+            tls_dir = getattr(_ENGINE_LAUNCH_TLS, "dispatch_lib_dir", None)
+            resolved_dir, _ = resolve_npu_dispatch_lib_dir(tls_dir)
+            if resolved_dir:
+                object.__setattr__(self, "litert_dispatch_lib_dir", resolved_dir)
+                return
+        orig_npu_post_init(self)
+
+    def _patched_engine_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        tls_spec_mode = getattr(_ENGINE_LAUNCH_TLS, "speculative_mode", None)
+        legacy_bool = kwargs.pop("enable_speculative_decoding", None)
+        if kwargs.get("speculative_decoding_config") is None and hasattr(
+            litert_lm, "SpeculativeDecodingConfig"
+        ):
+            eff_mode = tls_spec_mode
+            if eff_mode is None and legacy_bool is not None:
+                eff_mode = "on" if legacy_bool else "off"
+            if eff_mode in ("adaptive", "on"):
+                mode_enum = (
+                    litert_lm.SpeculativeDecodingMode.ADAPTIVE
+                    if eff_mode == "adaptive"
+                    else litert_lm.SpeculativeDecodingMode.ON
+                )
+                kwargs["speculative_decoding_config"] = litert_lm.SpeculativeDecodingConfig(
+                    mode=mode_enum
+                )
+        elif legacy_bool is not None:
+            kwargs["enable_speculative_decoding"] = legacy_bool
+        orig_engine_init(self, *args, **kwargs)
+
+    lm_interfaces.NPU.__post_init__ = _patched_npu_post_init  # type: ignore[method-assign]
+    litert_lm.Engine.__init__ = _patched_engine_init  # type: ignore[method-assign]
+    _LITERT_ACCELERATOR_SHIM_INSTALLED = True
+
+
+install_litert_engine_accelerator_shim()
+
+
+class ScalableLiteRTAgentConfig(LiteRTAgentConfig):
+    """Extends `LiteRTAgentConfig` with scalable 16k–256k KV-cache allocation,
+    `SpeculativeDecodingMode.ADAPTIVE` (MTP), and vendor NPU dispatch directory routing.
+    """
+
+    _max_kv_tokens_override: int = pydantic.PrivateAttr(default=LITERT_MAX_KV_TOKENS)
+    _max_output_tokens_override: int = pydantic.PrivateAttr(default=16_384)
+    _speculative_mode_override: str = pydantic.PrivateAttr(default="off")
+    _dispatch_lib_dir_override: str | None = pydantic.PrivateAttr(default=None)
+
+    def __init__(
+        self,
+        *,
+        max_kv_cache_tokens: int = LITERT_MAX_KV_TOKENS,
+        speculative_mode: str | bool = "off",
+        dispatch_lib_dir: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        kv, max_out, ceiling = compute_litert_context_limits(max_kv_cache_tokens)
+        norm_spec = normalize_speculative_mode(speculative_mode)
+        if "compaction_config" not in kwargs or kwargs["compaction_config"] is None:
+            kwargs["compaction_config"] = types.CompactionConfig(token_threshold=ceiling)
+        kwargs.setdefault("enable_speculative_decoding", norm_spec != "off")
+        super().__init__(**kwargs)
+        self._max_kv_tokens_override = kv
+        self._max_output_tokens_override = max_out
+        self._speculative_mode_override = norm_spec
+        self._dispatch_lib_dir_override = dispatch_lib_dir
+
+    def create_strategy(self, *, tool_runner: Any, hook_runner: Any) -> Any:
+        strategy = super().create_strategy(tool_runner=tool_runner, hook_runner=hook_runner)
+        strategy._max_kv_cache_tokens = self._max_kv_tokens_override
+        strategy._max_output_tokens = self._max_output_tokens_override
+
+        orig_aenter = strategy.__aenter__
+        spec_mode = self._speculative_mode_override
+        disp_dir = self._dispatch_lib_dir_override
+
+        async def _wrapped_aenter() -> Any:
+            _ENGINE_LAUNCH_TLS.speculative_mode = spec_mode
+            _ENGINE_LAUNCH_TLS.dispatch_lib_dir = disp_dir
+            try:
+                return await orig_aenter()
+            finally:
+                _ENGINE_LAUNCH_TLS.speculative_mode = None
+                _ENGINE_LAUNCH_TLS.dispatch_lib_dir = None
+
+        strategy.__aenter__ = _wrapped_aenter  # type: ignore[method-assign]
+        return strategy
 
 
 @dataclass(frozen=True)

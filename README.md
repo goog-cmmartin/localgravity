@@ -1,6 +1,6 @@
 # LocalGravity — Local Gemma 4 26B TUI & CLI
 
-Runs **Gemma 4 26B A4B** (`litert-community/gemma-4-26B-A4B-it-litert-lm`) on Apple Silicon Metal GPU via the **Antigravity Python SDK** (`LiteRTAgentConfig`), featuring a full-screen custom **Textual TUI**.
+Runs **Gemma 4** (`26B-A4B`, `12B`, `E4B`, `E2B`) locally via **LiteRT-LM** and the **Google Antigravity Python SDK**, featuring a full-screen custom **Textual TUI** with native support for **Apple Metal**, **NVIDIA TensorRT-RTX**, **Apple Core AI (Neural Engine)**, **Intel OpenVINO NPU**, **Multi-Token Prediction (MTP)** adaptive speculative decoding, and scalable **32K–256K** context windows.
 
 > **Full Feature Manual:** See **[TUI_GUIDE.md](TUI_GUIDE.md)** (or press **`F1`** / run **`/help <topic>`** inside the TUI) for the complete #1–#8 reference covering live JSON argument editing, Hooks v2, Skills, MCP OAuth/`gcloud`, Subagents, Hybrid Cloud+Local routing, Python Workflows, Reactive Triggers, Sandbox/Budgets, Structured Schemas, state files, and all CLI flags.
 
@@ -21,9 +21,33 @@ Runs **Gemma 4 26B A4B** (`litert-community/gemma-4-26B-A4B-it-litert-lm`) on Ap
 # Launch with a reactive file-watch trigger on Python edits
 ./gemma4-tui -w ~/path/to/project --watch "*.py:Review modified Python files for bugs"
 
+# Launch with 128K KV-cache context window + adaptive MTP speculative decoding
+./gemma4-tui --context-window 128k --speculative
+
+# Launch on NVIDIA TensorRT-RTX (Windows/Linux) or Apple Core AI ANE (macOS 27+)
+./gemma4-tui --model gemma4-26b --backend npu --speculative
+
 # Launch with structured JSON output + a 10-tool-call budget ceiling
 ./gemma4-tui --schema summary --max-tool-calls 10 -a metrics.json -p "Summarize metrics.json"
 ```
+
+---
+
+### Desktop Hardware Accelerators, Adaptive MTP & 256K Context (`/backend`, `/mtp`, `/model`)
+
+1. **Portable Multi-Accelerator Support (`--backend gpu|npu|cpu` + Vendor Dispatch Bridge):**
+   * **Apple Metal (`--backend gpu`, default on macOS):** Runs `Gemma 4 26B-A4B` up to **256K context** via ML Drift Metal (`~77–105 tok/s` decode on M5 Max).
+   * **NVIDIA TensorRT-RTX (`--backend npu` on Windows/Linux RTX 30+):** Auto-resolves `ai-edge-litert-sdk-nvidia` (`pip install ai-edge-litert-sdk-nvidia`) for **1.6x faster prefill** and **1.4x–3x faster decode** with MTP on unified `gemma-4-26B-A4B-it.litertlm`.
+   * **Apple Core AI Neural Engine (`--backend npu` on macOS 27+):** Auto-resolves `ai-edge-litert-sdk-apple-coreai` (`pip install ai-edge-litert-sdk-apple-coreai`) to offload `gemma-4-E2B-it_coreai_4k_32k.litertlm` (Text + Vision + Audio) onto the ANE at **13.2x lower power**.
+   * **Intel OpenVINO NPU (`--backend npu` on Intel Core Ultra):** Install `pip install "litert-lm[intel]"` to offload `Gemma 4 12B` / `26B-A4B` onto Intel AI Boost NPUs.
+   * Built-in preflight checks (`/backend` / `/model`) inspect `litert_lm.ModelInfo`, OS version, and installed vendor SDKs before loading, preventing mismatched checkpoint/backend crashes.
+
+2. **Adaptive Multi-Token Prediction (`--speculative`, `--speculative-mode`, `/mtp`):**
+   * Configures `SpeculativeDecodingConfig(mode=ADAPTIVE|ON|OFF)` directly on `litert_lm.Engine` — speculating dynamically when faster than plain decode (`adaptive`), or toggling live via **`/mtp [off|adaptive|on]`** (and **`Ctrl+F`**).
+
+3. **Scalable 32K–256K KV-Cache Context Window & Live `/model` Switcher:**
+   * Resize the C++ KV-cache allocation and derived auto-compaction ceiling via **`--context-window <32k|64k|128k|256k>`** or live via **`/context window 128k`** (or **`Ctrl+F`**).
+   * Run **`/model`** to inspect all locally imported `~/.litert-lm/models/*` checkpoints (`size`, `GPU/NPU` backends, `vision/audio`, `MTP:YES/NO`) or hot-switch models mid-session with `/model <alias> [gpu|npu|cpu]`.
 
 ---
 
@@ -116,8 +140,11 @@ Runs **Gemma 4 26B A4B** (`litert-community/gemma-4-26B-A4B-it-litert-lm`) on Ap
 | Command / Key | Action |
 | :--- | :--- |
 | `/manual` / `/help <topic>` (`F1`) | Open interactive Markdown reader for [TUI_GUIDE.md](TUI_GUIDE.md) (`[`/`]` browse sections) |
-| `/guardrails` (`Ctrl+F`) | Open OS Sandbox, Tool Truncation, `BudgetConfig` & `response_schema` manager (`Space` cycle, `c` reset) |
-| `/context` / `/usage` | Show exact C++ KV-cache context bar, compaction headroom & Top 5 largest tool/attachment calls |
+| `/guardrails` (`Ctrl+F`) | Open OS Sandbox, KV Window, MTP, Truncation, `BudgetConfig` & `response_schema` manager |
+| `/context [window 128k]` | Show exact C++ KV-cache bar & heavy calls (`/usage`), or resize KV window (`32k`–`256k`) |
+| `/model [alias] [gpu\|npu\|cpu]` | List imported `~/.litert-lm/models/*` checkpoints or hot-switch model & backend |
+| `/backend [gpu\|npu\|cpu]` | Inspect hardware accelerator preflight status (Metal, TensorRT-RTX, Core AI, OpenVINO) or switch |
+| `/mtp [off\|adaptive\|on]` | Toggle Multi-Token Prediction (MTP) speculative decoding (`/speculative`) |
 | `/truncate [4k\|8k\|off]` | Cap individual tool outputs via `ToolOutputTruncationConfig` (or `--max-tool-output-tokens`) |
 | `/sandbox [on\|off\|status]` | Inspect `exebox` `SandboxStatus` or toggle OS command sandboxing |
 | `/budget [tokens\|tools\|models N]` | Configure `BudgetConfig` limits (`/budget off` clears) |
@@ -154,7 +181,7 @@ Runs **Gemma 4 26B A4B** (`litert-community/gemma-4-26B-A4B-it-litert-lm`) on Ap
 
 - [TUI_GUIDE.md](TUI_GUIDE.md) — Complete #1–#8 TUI & CLI user manual (also rendered in-TUI via `F1` / `/manual` / `/help <topic>`)
 - [gemma_tui.py](gemma_tui.py) / [gemma4-tui](gemma4-tui) — Full-screen Textual TUI
-- [guardrails_manager.py](guardrails_manager.py) — Exact C++ LiteRT KV-cache & SentencePiece token telemetry, OS `exebox` sandbox status, `BudgetConfig`, `response_schema` presets, & multimodal attachment resolver
+- [guardrails_manager.py](guardrails_manager.py) — Desktop accelerator & NPU dispatch bridge, adaptive MTP, scalable 32K–256K KV context, C++ token telemetry, OS `exebox` sandbox, `BudgetConfig`, `response_schema`, & multimodal attachments
 - [triggers_manager.py](triggers_manager.py) — Hot-swappable `on_file_change` & `every` `TriggerRunner` manager
 - [subagents_manager.py](subagents_manager.py) — Specialist subagent registry + `HybridCloudArchitect` Vertex ADC / API key bridge
 - [mcp_manager.py](mcp_manager.py) — MCP registry + ADC / `gcloud` / OAuth 2.1 PKCE auth resolver

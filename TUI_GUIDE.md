@@ -243,16 +243,22 @@ Because `LiveTriggerController` binds `TriggerRunner` directly to the active con
 
 Managed by [guardrails_manager.py](guardrails_manager.py) (`Ctrl+F` or `/guardrails`):
 
-### 1. Exact C++ LiteRT Context Window Gauge, Heavy-Call Alerts & `/truncate`
-Unlike approximate character heuristics, `gemma4-tui` reads **exact token counts** directly from `litert-lm`'s C++ engine (`conv.token_count` and `engine.tokenize()` inside `server.engine_lock`):
-- **Live Status Bar KV-Cache Gauge:** Displays `Ctx: 15.4k/41.0k (38%)` after every model step — comparing live KV-cache occupancy against LiteRT's **`40,960`-token auto-compaction ceiling** (`65,536` max KV cache − `16,384` max output reserve − `8,192` safety buffer), escalating to `⚠ Ctx:` at ≥70% and `🔥 Ctx:` at ≥85%.
+### 1. Exact C++ LiteRT Context Window Gauge, Scalable 32K–256K KV Cache, MTP & Accelerators
+Unlike approximate character heuristics, `gemma4-tui` reads **exact token counts** directly from `litert-lm`'s C++ engine (`conv.token_count` and `engine.tokenize()` inside `server.engine_lock`) and scales cleanly across desktop GPU/NPU accelerators:
+- **Live Status Bar KV-Cache Gauge & Scalable Context (`32K`–`256K`):** Displays `Ctx: 15.4k/41.0k (38%)` after every model step — comparing live KV-cache occupancy against the derived auto-compaction ceiling (`40,960` at default `64k`, `106,496` at `128k`, `237,568` at `256k`, or `20,480` at `32k`), escalating to `⚠ Ctx:` at ≥70% and `🔥 Ctx:` at ≥85%.
 - **Per-Tool-Call Token Badges & Heavy-Payload Alerts:** Every tool card (`view_file`, `search_directory`, `run_command`, `call_mcp_tool`, etc.) measures the verbatim `ToolResponse` string entering the KV cache (`+420 tok` or `⚠ HEAVY +6.8k tok` when ≥3,000 tokens) and posts a proactive `⚠ Large tool output` notice if no truncation cap is set. (Attached images also record their exact `+280 vision tok` budget.)
-- **Context Breakdown & Single-Tool Truncation Commands:**
+- **Desktop Accelerators, Adaptive MTP & Model Switcher:**
+  - Supports `--backend gpu` (**Apple Metal** / WebGPU) and `--backend npu` (**NVIDIA TensorRT-RTX** via `ai-edge-litert-sdk-nvidia`, **Apple Core AI ANE** on macOS 27+ via `ai-edge-litert-sdk-apple-coreai`, and **Intel OpenVINO NPU** via `litert-lm[intel]`).
+  - Supports **Multi-Token Prediction (MTP)** via `SpeculativeDecodingConfig` (`off`, `adaptive`, `on`).
+- **Context, Accelerator, MTP & Model Commands:**
 ```text
 /context                      # Visual [████░░░░░░] KV bar, headroom, peak KV, & Top 5 largest tool/attachment calls
-/usage                        # Alias for /context
+/context window 128k          # Resize C++ KV-cache capacity live (supports 16k, 32k, 64k, 128k, 256k)
+/model                        # List ~/.litert-lm/models/* aliases with size, GPU/NPU backends, vision/audio, & MTP
+/model gemma4-26b gpu         # Hot-switch active checkpoint & backend preserving conversation history
+/backend [status|gpu|npu|cpu] # Run hardware/OS accelerator preflight check or switch backend
+/mtp [off|adaptive|on]        # Toggle Multi-Token Prediction speculative decoding (`adaptive` recommended)
 /truncate 4k                  # Cap individual tool outputs via ToolOutputTruncationConfig(max_tokens=4000)
-/truncate 8k                  # Allow up to 8,000 tokens per tool result
 /truncate off                 # Disable per-tool output truncation
 ```
 
@@ -328,9 +334,14 @@ Check these into version control to share project setup across a team:
 | `-r`, `--resume ID` | Resume saved session by full ID or prefix |
 | `-p`, `--prompt TEXT` | Auto-submit initial prompt once TUI finishes booting |
 | `-a`, `--attach FILE` | Queue attachment (`Image`, `Document`, `Audio`, `Video`; repeatable) |
-| `--model-path PATH` | Path to `.litertlm` weights (default: `~/.litert-lm/models/gemma4-26b/model.litertlm`) |
-| `--backend gpu\|cpu\|npu` | LiteRT hardware backend (default: `gpu`) |
-| `--speculative` | Enable multi-token speculative decoding |
+| `--model`, `--model-path REF` | Model alias in `~/.litert-lm/models/` (e.g. `gemma4-26b`) or `.litertlm` file path |
+| `--backend gpu\|cpu\|npu` | Hardware backend: `gpu` (Apple Metal / WebGPU), `npu` (TensorRT-RTX / Core AI / OpenVINO), or `cpu` |
+| `--speculative` | Enable Multi-Token Prediction (MTP) speculative decoding in `adaptive` mode |
+| `--speculative-mode off\|adaptive\|on` | Explicit MTP speculative decoding mode |
+| `--context-window TOKENS` | LiteRT KV-cache capacity (`32k`, `64k`, `128k`, `256k`; default: `64k`) |
+| `--cache-dir DIR` | Directory for compiled engine / shader caches (Metal, TensorRT-RTX, Core AI) |
+| `--vision-backend gpu\|cpu\|npu` | Override backend for the vision encoder (default: auto-detected via `ModelInfo`) |
+| `--dispatch-lib-dir DIR` | Explicit LiteRT NPU vendor dispatch library directory |
 | `--allow-commands` | Start with `Cmds: Auto` instead of `Ask` |
 | `--allow-edits` | Start with `Edits: Auto` instead of unified diff review |
 | `--no-sandbox` | Disable OS `exebox` command sandboxing (`enable_sandbox=False`) |
@@ -360,7 +371,7 @@ Supports interactive terminal REPL (no args) or headless scriptable one-shot exe
 # One-shot image vision analysis
 ./gemma4 -i screenshot.png -p "Describe any layout issues in this UI"
 ```
-Accepts `-p/--prompt`, `-i/--image`, `-a/--attach`, `-w/--workspace`, `--model-path`, `--backend`, `--speculative`, `--allow-commands`, `--no-sandbox`, `--schema`, `--max-tokens`, `--max-tool-calls`, `--max-model-calls`, `--skills-dir`, `--no-skills`, `--mcp-config`, `--enable-mcp`, `--no-mcp`, `--no-subagents`, `--hybrid`, and `--no-thoughts`.
+Accepts `-p/--prompt`, `-i/--image`, `-a/--attach`, `-w/--workspace`, `--model/--model-path`, `--backend`, `--speculative`, `--speculative-mode`, `--context-window`, `--cache-dir`, `--vision-backend`, `--dispatch-lib-dir`, `--allow-commands`, `--no-sandbox`, `--schema`, `--max-tokens`, `--max-tool-calls`, `--max-model-calls`, `--skills-dir`, `--no-skills`, `--mcp-config`, `--enable-mcp`, `--no-mcp`, `--no-subagents`, `--hybrid`, and `--no-thoughts`.
 
 ---
 
@@ -369,8 +380,11 @@ Accepts `-p/--prompt`, `-i/--image`, `-a/--attach`, `-w/--workspace`, `--model-p
 | Command | Aliases | Summary |
 | :--- | :--- | :--- |
 | `/help [topic]` | `/manual`, `/guide`, `/docs` (`F1`) | Inline quick cheat sheet (no args) or interactive Markdown manual jumped to `topic` |
-| `/guardrails` | `/limits` (`Ctrl+F`) | Open OS Sandbox, Tool Truncation, `BudgetConfig` & `response_schema` dashboard |
-| `/context` | `/usage` | Show exact C++ KV-cache visual bar, compaction headroom, & Top 5 largest tool/attachment calls |
+| `/guardrails` | `/limits` (`Ctrl+F`) | Open OS Sandbox, KV Window, MTP, Truncation, `BudgetConfig` & `response_schema` dashboard |
+| `/context [window <size>]` | `/usage` | Show exact C++ KV-cache visual bar & heavy calls, or resize KV window (`32k`–`256k`) |
+| `/model [alias] [gpu\|npu\|cpu]` | `/models` | List locally imported `.litertlm` checkpoints or hot-switch model & backend |
+| `/backend [status\|gpu\|npu\|cpu]` | `/accelerator` | Inspect accelerator preflight status (Metal, TensorRT-RTX, Core AI, OpenVINO) or switch |
+| `/mtp [off\|adaptive\|on\|toggle]` | `/speculative` | Configure Multi-Token Prediction (MTP) speculative decoding |
 | `/truncate [max_tok\|off]` | — | Cap single tool outputs via `ToolOutputTruncationConfig` (e.g. `/truncate 4k`) |
 | `/sandbox [status\|on\|off\|toggle]` | — | Inspect macOS `exebox` `SandboxStatus` or toggle command sandboxing |
 | `/budget [tokens\|input\|output\|tools\|models N \| scope \| off]` | — | Configure or clear `BudgetConfig` limits |
