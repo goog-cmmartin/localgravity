@@ -149,6 +149,38 @@ def _write_system_clipboard(text: str) -> bool:
     return False
 
 
+def _read_system_clipboard() -> str:
+    """Reads UTF-8 text from the native OS clipboard (`pbpaste` on macOS)."""
+    candidates: list[list[str]] = []
+    if sys.platform == "darwin":
+        candidates.append(["pbpaste"])
+    elif sys.platform == "win32":
+        candidates.append(["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"])
+    else:
+        for cmd in (
+            ["wl-paste", "--no-newline"],
+            ["xclip", "-selection", "clipboard", "-o"],
+            ["xsel", "--clipboard", "--output"],
+        ):
+            if shutil.which(cmd[0]):
+                candidates.append(cmd)
+
+    for cmd in candidates:
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout is not None:
+                return res.stdout.decode("utf-8", errors="replace")
+        except Exception:
+            continue
+    return ""
+
+
 _FENCED_CODE_RE = re.compile(r"```[^\n`]*\n(.*?)```", re.DOTALL)
 
 
@@ -1849,11 +1881,102 @@ class HelpManualModal(ModalScreen[None]):
 # ---------------------------------------------------------------------------
 
 
+class PromptInput(Input):
+    """Single-line prompt box with AGY-style `[Pasted Text #N +M lines]` multiline paste placeholders."""
+
+    BINDINGS = [
+        Binding("ctrl+v", "paste_from_clipboard", "Paste Clipboard", show=False),
+    ]
+
+    _INLINE_PASTE_MAX_CHARS = 240
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._pasted_blocks: dict[str, str] = {}
+        self._paste_counter: int = 0
+
+    def insert_pasted_text(self, raw_text: str) -> str | None:
+        """Inserts short single-line pastes inline, or stashes multiline/large pastes behind a chip."""
+        if not raw_text:
+            return None
+        normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+        # Treat a single short line (even with one trailing newline) as normal inline text
+        stripped_one_nl = normalized[:-1] if normalized.endswith("\n") else normalized
+        if "\n" not in stripped_one_nl and len(stripped_one_nl) < self._INLINE_PASTE_MAX_CHARS:
+            if self.selection.is_empty:
+                self.insert_text_at_cursor(stripped_one_nl)
+            else:
+                self.replace(stripped_one_nl, *self.selection)
+            return None
+
+        content = stripped_one_nl
+        n_lines = content.count("\n") + 1
+        self._paste_counter += 1
+        if n_lines >= 2:
+            token = f"[Pasted Text #{self._paste_counter} +{n_lines} lines]"
+        else:
+            token = f"[Pasted Text #{self._paste_counter} +{len(content):,} chars]"
+        self._pasted_blocks[token] = content
+
+        if self.selection.is_empty:
+            self.insert_text_at_cursor(token)
+        else:
+            self.replace(token, *self.selection)
+        return token
+
+    async def on_event(self, event: events.Event) -> None:
+        if isinstance(event, events.Paste):
+            if event.text:
+                self.insert_pasted_text(event.text)
+            event.prevent_default()
+            event.stop()
+            return
+        await super().on_event(event)
+
+    def action_paste_from_clipboard(self) -> None:
+        clip = _read_system_clipboard()
+        if clip:
+            self.insert_pasted_text(clip)
+
+    def action_delete_left(self) -> None:
+        """Atomically deletes an entire `[Pasted Text #N ...]` placeholder chip on Backspace."""
+        if self.selection.is_empty and self._pasted_blocks:
+            pos = self.cursor_position
+            prefix = self.value[:pos]
+            for token in list(self._pasted_blocks):
+                if prefix.endswith(token):
+                    self.delete(pos - len(token), pos)
+                    self._pasted_blocks.pop(token, None)
+                    return
+        super().action_delete_left()
+
+    def consume_expanded_value(self) -> str:
+        """Expands all intact `[Pasted Text #N ...]` placeholders into their full text and resets input."""
+        raw = self.value
+        self.value = ""
+        if self._pasted_blocks:
+            # Replace in reverse insertion order in case of nested edits, though tokens are unique
+            for token, full_text in self._pasted_blocks.items():
+                if token in raw:
+                    raw = raw.replace(token, full_text)
+            self._pasted_blocks.clear()
+        self._paste_counter = 0
+        return raw.strip()
+
+
 class UserTurnWidget(Static):
     """Displays a user prompt and any attached multimodal file badges."""
 
+    _MAX_VISIBLE_LINES = 24
+
     def __init__(self, text: str, attachments: list[str] | list[ResolvedAttachment]) -> None:
         self.raw_prompt = text
+        lines = text.splitlines()
+        if len(lines) > self._MAX_VISIBLE_LINES:
+            hidden = len(lines) - self._MAX_VISIBLE_LINES
+            display_text = "\n".join(lines[: self._MAX_VISIBLE_LINES]) + f"\n... [+{hidden} more pasted lines]"
+        else:
+            display_text = text
         badge = ""
         if attachments:
             labels = [
@@ -1861,7 +1984,7 @@ class UserTurnWidget(Static):
                 for a in attachments
             ]
             badge = f"\n[Attached: {', '.join(labels)}]"
-        super().__init__(f"You\n{text}{badge}", classes="user-turn", markup=False)
+        super().__init__(f"You\n{display_text}{badge}", classes="user-turn", markup=False)
 
 
 class StructuredOutputWidget(Collapsible):
@@ -2669,8 +2792,8 @@ class GemmaTuiApp(App[None]):
         with Horizontal(id="status-bar"):
             yield Static("⚡ Booting LiteRT Engine...", id="status-left", markup=False)
             yield Static(self._format_right_status(), id="status-right", markup=False)
-        yield Input(
-            placeholder="Message Gemma 4 26B... (/guardrails, /schema, /budget, /watch, /agents, /mcp, /attach, /help)",
+        yield PromptInput(
+            placeholder="Message Gemma 4 26B... (/guardrails, /model, /context, /watch, /agents, /mcp, /attach, /help)",
             id="prompt-input",
         )
         yield Footer()
@@ -3536,8 +3659,11 @@ class GemmaTuiApp(App[None]):
 
     @on(Input.Submitted, "#prompt-input")
     async def _on_prompt_submitted(self, event: Input.Submitted) -> None:
-        raw = event.value.strip()
-        event.input.value = ""
+        if isinstance(event.input, PromptInput):
+            raw = event.input.consume_expanded_value()
+        else:
+            raw = event.value.strip()
+            event.input.value = ""
         if not raw:
             return
 
@@ -3591,6 +3717,7 @@ class GemmaTuiApp(App[None]):
                 "  /mcp [eager|lazy|refresh] Open MCP & OAuth manager (Ctrl+G: Space toggle, 'e' eager/lazy, 'i' import)\n"
                 "  /skills                  Open loaded Agent Skills browser (Ctrl+S) or `/<skill-name>`\n"
                 "  /attach <path>           Attach Image, Audio, Document (PDF/JSON/CSV/TXT/code), or Video\n"
+                "  /paste [prompt]          Insert multiline OS clipboard into prompt (`Cmd+V` / `Ctrl+V` also auto-summarizes!)\n"
                 "  /copy [last|code|json|diff|all]  Copy reply, code block, JSON, diff, or transcript (drag also auto-copies!)\n"
                 "  /resume | /rename | /new Manage persisted conversation sessions (Ctrl+R / Ctrl+N)\n"
                 "  /diffs | /auto | /verify Toggle diff review (`e` edits JSON args), command approvals, or StopHook\n"
@@ -3607,6 +3734,25 @@ class GemmaTuiApp(App[None]):
 
         if cmd in ("/copy", "/cp", "/yank"):
             self._handle_copy_command(arg)
+            return True
+
+        if cmd == "/paste":
+            clip = _read_system_clipboard()
+            if not clip:
+                self.post_system_notice("Clipboard is empty (nothing returned by `pbpaste`).")
+                return True
+            try:
+                inp = self.query_one("#prompt-input", PromptInput)
+                if arg:
+                    inp.insert_text_at_cursor(f"{arg} ")
+                chip = inp.insert_pasted_text(clip)
+                inp.focus()
+                if chip:
+                    self.post_system_notice(
+                        f"📋 Inserted `{chip}` into prompt — type any extra context and press Enter to send."
+                    )
+            except NoMatches:
+                pass
             return True
 
         if cmd in ("/guardrails", "/limits"):

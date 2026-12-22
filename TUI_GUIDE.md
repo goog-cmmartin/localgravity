@@ -37,7 +37,8 @@ Comprehensive reference for **`gemma4-tui`** ([gemma_tui.py](gemma_tui.py)) and 
 | `Ctrl+L` | Clear visual transcript cards (preserves underlying session state) |
 | `Ctrl+Q` | Cleanly stop triggers, subagents, and the LiteRT engine and exit |
 
-### Clipboard & Copy Support (`pbcopy` + OSC 52)
+### Multiline Paste Placeholders & Clipboard (`pbpaste` / `pbcopy` + OSC 52)
+- **AGY-Style Multiline Paste (`Cmd+V`, `Ctrl+V`, or `/paste`):** Pasting multi-line code, logs, or stack traces into the prompt inserts a compact inline placeholder chip such as **`[Pasted Text #1 +42 lines]`** so you can keep typing before/after it or paste multiple snippets (`#1`, `#2`, …). Pressing **`Backspace`** right after a chip removes the whole chip atomically, and pressing **`Enter`** expands every chip back into its full verbatim multiline text. (You can also run `/paste [optional prefix]` to pull directly from `pbpaste`.)
 - **Mouse Drag Auto-Copy:** Click and drag anywhere on the canvas (or inside any modal) — releasing the mouse **automatically copies** the highlighted text to both your native macOS clipboard (`pbcopy`, so Apple `Terminal.app`, iTerm2, Ghostty, VS Code, and tmux all work natively) and OSC 52, showing a brief `📋 Clipboard` toast. (`Ctrl+C` / `Cmd+C` also copies active selections.)
 - **Clean `/copy` Slash Commands** *(aliases: `/cp`, `/yank`)*:
   - `/copy` *(or `/copy last`)* — Copy the latest assistant response as raw unwrapped Markdown
@@ -403,6 +404,7 @@ Accepts `-p/--prompt`, `-i/--image`, `-a/--attach`, `-w/--workspace`, `--model/-
 | `/resume [session_id_prefix]` | `/switch`, `/sessions` (`Ctrl+R`) | Open saved session picker or switch directly by ID prefix |
 | `/rename <new session title>` | — | Set or update the custom title of the current saved session |
 | `/new` | `Ctrl+N` | Start a fresh persisted conversation session |
+| `/paste [prompt_prefix]` | `Ctrl+V` | Insert multiline OS clipboard into prompt as `[Pasted Text #N +M lines]` |
 | `/copy [last\|code [N\|all]\|json\|diff\|output\|thoughts\|all]` | `/cp`, `/yank` | Copy clean Markdown, code block, JSON, diff, tool output, thoughts, or full transcript |
 | `/attach <file>` / `/unattach` | — | Queue or clear `Image`, `Document`, `Audio`, or `Video` attachments |
 | `/diffs` | `/edits` | Toggle file edits between Unified Diff Review (`Review`) and Auto-Apply (`Auto`) |

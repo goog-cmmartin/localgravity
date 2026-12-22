@@ -131,7 +131,7 @@ Runs **Gemma 4** (`26B-A4B`, `12B`, `E4B`, `E2B`) locally via **LiteRT-LM** and 
 * **Persistent Sessions (`Ctrl+R`, `/resume`, `/rename`, `-c` / `-r`):** Every conversation is saved to `~/.gemini/gemma-tui/sessions/<id>.db` with full visual transcript restoration on resume and custom session titles via `/rename <title>`.
 * **Hooks v2, Unified Diffs & Live JSON Arg Editing (`/diffs`, `/verify`):** Pre-computes colored unified diffs before file writes, lets you press **`e`** inside the confirmation modal to live-edit tool JSON arguments (`Ctrl+S` runs edited args; `Esc` refreshes the diff preview), and supports post-turn auto-repair loops via `/verify <shell_cmd>`.
 * **Agent Skills (`Ctrl+S`, `/skills`, `/<skill-name>`):** Auto-discovers `SKILL.md` workflows across `--skills-dir`, `.agents/skills/`, and `~/.agents/skills/`, with `/skills create <name> <desc>` scaffolding.
-* **Native Clipboard (`pbcopy` + OSC 52):** Mouse drag selection automatically copies on release, alongside `/copy [last|code [N|all]|json|diff|output|thoughts|all]`.
+* **Multiline Paste & Native Clipboard (`pbpaste`/`pbcopy` + OSC 52):** Pasting multiline text (`Cmd+V`, `Ctrl+V`, or `/paste`) inserts AGY-style **`[Pasted Text #1 +42 lines]`** chips that expand automatically on `Enter` (with single-key `Backspace` chip deletion); mouse drag selection auto-copies on release alongside `/copy [last|code [N|all]|json|diff|output|thoughts|all]`.
 
 ---
 
@@ -170,6 +170,7 @@ Runs **Gemma 4** (`26B-A4B`, `12B`, `E4B`, `E2B`) locally via **LiteRT-LM** and 
 | `/diffs` / `/auto` | Toggle file-edit diff modal (`Edits`) or command/URL/MCP/Cloud prompts (`Cmds`) |
 | `/verify [cmd\|off]` | Configure post-turn `StopHook` verification command (e.g. `pytest -q`) |
 | `/attach <path>` / `/unattach` | Attach or clear `Image`, `Document` (JSON/CSV/TXT/PDF/code), `Audio`, or `Video` files |
+| `/paste [prefix]` (`Ctrl+V`) | Insert multiline clipboard into prompt as `[Pasted Text #N +M lines]` (expands on `Enter`) |
 | `/copy [last\|code\|json\|diff\|all]` | Copy raw Markdown reply, code block (`code [N\|all]`), JSON, diff, tool output, or transcript (`pbcopy` + drag auto-copy) |
 | `Ctrl+O` / `Ctrl+T` | Expand/collapse all tool output & diff cards (`Ctrl+O`) or reasoning blocks (`Ctrl+T`) |
 | `F2` / `i` / `/` | Jump cursor focus straight to the prompt box (`/` pre-starts a slash command) |
