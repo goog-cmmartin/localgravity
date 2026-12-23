@@ -36,6 +36,7 @@ from guardrails_manager import (
     ToolTokenRecord,
     VALID_SPECULATIVE_MODES,
     build_local_litert_payload,
+    build_localgravity_banner,
     classify_tool_payload_key,
     compute_litert_context_limits,
     count_litert_tokens,
@@ -2799,18 +2800,11 @@ class GemmaTuiApp(App[None]):
         )
         yield Footer()
 
-    def _welcome_text(self) -> str:
-        short_ws = self.workspace.replace(os.path.expanduser("~"), "~")
-        skills_note = (
-            f"{len(self.loaded_skills)} skill{'s' if len(self.loaded_skills) != 1 else ''}"
-            if not self.disable_skills
-            else "skills off"
-        )
+    def _welcome_text(self) -> Text:
         mcp_entries = [] if self.disable_mcp else self.mcp_store.load_entries(self.extra_mcp_configs)
         active_mcps = sum(1 for e in mcp_entries if e.enabled or e.name in self.force_enable_mcp)
         specs = [] if self.disable_subagents else self.subagent_store.load_specs()
         active_subs = sum(1 for s in specs if s.enabled)
-        hybrid_tag = " + ☁ Hybrid ON" if self.hybrid_enabled else ""
         trig_specs = self.trigger_store.load_specs()
         enabled_trigs = sum(1 for t in trig_specs if t.enabled)
         trig_note = (
@@ -2818,12 +2812,22 @@ class GemmaTuiApp(App[None]):
             if not self.trigger_controller.paused
             else "triggers paused"
         )
-        mdl_label = format_model_display_name(self.model_path)
-        mtp_tag = f"  •  ⚡ MTP:{self.speculative_mode}" if self.speculative_mode != "off" else ""
-        return (
-            f"{mdl_label}  •  LiteRT-LM [{self.accelerator_status.display_name}]{mtp_tag}  •  LocalGravity\n"
-            f"Workspace: {short_ws}  •  {active_subs} subagents{hybrid_tag}  •  {trig_note}  •  {skills_note}  •  {active_mcps}/{len(mcp_entries)} MCP\n"
-            "Shortcuts:  F1 Guide  |  Ctrl+F Guardrails  |  Ctrl+Y Triggers  |  Ctrl+B Agents  |  Ctrl+G MCP  |  Ctrl+S Skills  |  /model  |  /help"
+        return build_localgravity_banner(
+            model_path=self.model_path,
+            modality_info=self.modality_info,
+            accelerator_status=self.accelerator_status,
+            workspace=self.workspace,
+            max_kv_tokens=self.max_kv_tokens,
+            speculative_mode=self.speculative_mode,
+            sandbox_enabled=self.sandbox_enabled,
+            subagents_count=active_subs,
+            skills_count=None if self.disable_skills else len(self.loaded_skills),
+            active_mcps=active_mcps,
+            total_mcps=len(mcp_entries),
+            triggers_note=trig_note,
+            hybrid_enabled=self.hybrid_enabled,
+            session_id=self.conversation_id,
+            mode="tui",
         )
 
     def _format_right_status(self) -> str:

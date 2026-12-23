@@ -16,6 +16,7 @@ from guardrails_manager import (
     ScalableLiteRTAgentConfig,
     SessionBudgetSettings,
     build_local_litert_payload,
+    build_localgravity_banner,
     format_model_display_name,
     inspect_litert_accelerator,
     inspect_litert_modalities,
@@ -24,6 +25,7 @@ from guardrails_manager import (
     resolve_model_reference,
     resolve_schema_spec,
 )
+from rich.console import Console
 from mcp_manager import McpConfigStore
 from subagents_manager import HybridCloudArchitect, SubagentStore
 
@@ -278,10 +280,12 @@ async def async_main() -> int:
         if not s.skill_dir.startswith(workspace + os.sep) and s.skill_dir != workspace:
             allowed_roots.append(s.skill_dir)
 
+    total_mcp_entries = 0
     mcp_sdk_servers: list[types.McpServerConfig] = []
     if not args.no_mcp:
         mcp_store = McpConfigStore(DEFAULT_STATE_DIR, workspace=workspace)
         mcp_entries = mcp_store.load_entries(args.mcp_config)
+        total_mcp_entries = len(mcp_entries)
         mcp_sdk_servers, mcp_warnings = await mcp_store.build_sdk_mcp_servers(
             mcp_entries, force_enable_names=set(args.enable_mcp or [])
         )
@@ -385,10 +389,24 @@ async def async_main() -> int:
     if args.prompt:
         await run_oneshot(config, args, modality_info)
     else:
-        print(
-            f"Starting LocalGravity ({format_model_display_name(model_path)} on {acc_status.display_name}, workspace={workspace})..."
+        banner = build_localgravity_banner(
+            model_path=model_path,
+            modality_info=modality_info,
+            accelerator_status=acc_status,
+            workspace=workspace,
+            max_kv_tokens=max_kv_tokens,
+            speculative_mode=effective_spec_mode,
+            sandbox_enabled=not args.no_sandbox,
+            subagents_count=len(subagents) if subagents else 0,
+            skills_count=None if args.no_skills else len(skills),
+            active_mcps=len(mcp_sdk_servers),
+            total_mcps=total_mcp_entries,
+            hybrid_enabled=bool(args.hybrid),
+            mode="cli",
         )
-        print("Type 'exit' or 'quit' (or press Ctrl+C) to end the session.\n")
+        Console().print()
+        Console().print(banner)
+        Console().print()
         await run_interactive_loop(config)
     return 0
 

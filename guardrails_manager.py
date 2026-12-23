@@ -5,18 +5,21 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field
 import importlib
+import importlib.metadata as importlib_metadata
 import json
 import mimetypes
 import os
 import pathlib
 import platform
 import re
+import subprocess
 import sys
 import threading
 from typing import Any
 
 import pydantic
 from google.antigravity import LiteRTAgentConfig, from_bytes, types
+from rich.text import Text
 
 # Built-in JSON Schema presets for `/schema preset <name>` and GuardrailsModal
 SCHEMA_PRESETS: dict[str, dict[str, Any]] = {
@@ -1564,3 +1567,299 @@ def count_litert_tokens(agent: Any, payload: Any) -> tuple[int, bool]:
                     pass
 
     return max(1, len(text.encode("utf-8")) // 4), False
+
+
+# ---------------------------------------------------------------------------
+# 24-Bit TrueColor Half-Block "LocalGravity" Startup Banner (TUI & CLI)
+# ---------------------------------------------------------------------------
+
+LOCALGRAVITY_VERSION = "0.3.0"
+
+_BANNER_PALETTE: dict[str, str | None] = {
+    ".": None,         # transparent (inherits terminal / card background)
+    "s": "#818cf8",    # starlight indigo
+    "h": "#312e81",    # deep cosmic shadow
+    "b": "#4338ca",    # indigo planet body
+    "v": "#6d28d9",    # violet atmosphere
+    "a": "#d97706",    # warm amber aura
+    "g": "#fbbf24",    # bright gold core
+    "Y": "#fef08a",    # white-gold singularity spark
+    "c": "#0891b2",    # deep cyan ring edge
+    "C": "#22d3ee",    # electric cyan orbital ring
+    "w": "#cffafe",    # ice-white ring highlight
+}
+
+# 18 wide x 12 tall square pixels -> renders as 18 chars wide x 6 terminal rows
+_LOCALGRAVITY_PIXEL_GRID: tuple[str, ...] = (
+    "...s...........cCw",
+    "......hhhhhh..cCC.",
+    ".....hbbbbbbhcCC..",
+    "....hbvvaaavvCCc..",
+    "....hbvagYgavCC...",
+    "...cchvagYgaCCbh..",
+    "..cCChbvaaaCCvbh..",
+    ".cCChbbvCCvvvbh...",
+    "cCC..bbcCCbbbbh...",
+    "wcC...cCCchhhh....",
+    ".cc.cCC.......s...",
+    "..ccc.............",
+)
+
+_CACHED_HOST_HARDWARE: str | None = None
+_CACHED_SDK_VERSIONS: tuple[str, str] | None = None
+
+
+def _get_host_hardware_label() -> str:
+    global _CACHED_HOST_HARDWARE
+    if _CACHED_HOST_HARDWARE is not None:
+        return _CACHED_HOST_HARDWARE
+    chip = ""
+    ram_gb = 0
+    try:
+        if sys.platform == "darwin":
+            chip = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ).strip()
+            mem_bytes = int(
+                subprocess.check_output(
+                    ["sysctl", "-n", "hw.memsize"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.0,
+                ).strip()
+            )
+            ram_gb = round(mem_bytes / (1024**3))
+        elif sys.platform.startswith("linux"):
+            if os.path.isfile("/proc/cpuinfo"):
+                for ln in pathlib.Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+                    if ln.lower().startswith("model name"):
+                        chip = ln.split(":", 1)[1].strip()
+                        break
+            if os.path.isfile("/proc/meminfo"):
+                for ln in pathlib.Path("/proc/meminfo").read_text(errors="replace").splitlines():
+                    if ln.startswith("MemTotal:"):
+                        kb = int(ln.split()[1])
+                        ram_gb = round(kb / (1024**2))
+                        break
+    except Exception:
+        pass
+
+    if not chip:
+        chip = platform.processor() or platform.machine() or sys.platform
+    if ram_gb > 0:
+        mem_kind = "Unified" if (sys.platform == "darwin" and platform.machine() == "arm64") else "RAM"
+        _CACHED_HOST_HARDWARE = f"{chip} ({ram_gb} GB {mem_kind})"
+    else:
+        _CACHED_HOST_HARDWARE = chip
+    return _CACHED_HOST_HARDWARE
+
+
+def _get_runtime_versions() -> tuple[str, str]:
+    global _CACHED_SDK_VERSIONS
+    if _CACHED_SDK_VERSIONS is not None:
+        return _CACHED_SDK_VERSIONS
+    try:
+        ag_v = importlib_metadata.version("google-antigravity")
+    except Exception:
+        ag_v = "local"
+    try:
+        lt_v = importlib_metadata.version("litert-lm")
+    except Exception:
+        lt_v = "local"
+    _CACHED_SDK_VERSIONS = (ag_v, lt_v)
+    return _CACHED_SDK_VERSIONS
+
+
+def _detect_git_branch_fast(workspace: str) -> str | None:
+    """Detects the active Git branch (supports both classic `.git/HEAD` and Git `reftable` storage)."""
+    try:
+        cur = pathlib.Path(workspace).resolve()
+        has_git = False
+        for parent in (cur, *cur.parents):
+            git_entry = parent / ".git"
+            head_file: pathlib.Path | None = None
+            if git_entry.is_dir():
+                has_git = True
+                head_file = git_entry / "HEAD"
+            elif git_entry.is_file():
+                has_git = True
+                raw_ptr = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+                if raw_ptr.startswith("gitdir:"):
+                    rel_dir = raw_ptr.split(":", 1)[1].strip()
+                    resolved_git = (parent / rel_dir).resolve()
+                    head_file = resolved_git / "HEAD"
+            if head_file is not None and head_file.is_file():
+                ref = head_file.read_text(encoding="utf-8", errors="replace").strip()
+                if ref.startswith("ref: refs/heads/"):
+                    branch = ref[len("ref: refs/heads/") :]
+                    if branch and branch != ".invalid":
+                        return branch
+                elif ref:
+                    return ref[:7]
+                break
+        if has_git:
+            out = subprocess.check_output(
+                ["git", "-C", str(cur), "rev-parse", "--abbrev-ref", "HEAD"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ).strip()
+            if out and out != "HEAD":
+                return out
+    except Exception:
+        pass
+    return None
+
+
+def _render_emblem_rows() -> list[Text]:
+    """Renders the 18x12 LocalGravity pixel grid into 6 TrueColor half-block `Text` rows."""
+    rows: list[Text] = []
+    for y in range(0, len(_LOCALGRAVITY_PIXEL_GRID), 2):
+        top_row = _LOCALGRAVITY_PIXEL_GRID[y]
+        bot_row = _LOCALGRAVITY_PIXEL_GRID[y + 1]
+        row_txt = Text()
+        for t_ch, b_ch in zip(top_row, bot_row):
+            tc = _BANNER_PALETTE.get(t_ch)
+            bc = _BANNER_PALETTE.get(b_ch)
+            if tc is None and bc is None:
+                row_txt.append(" ")
+            elif tc is not None and bc is None:
+                row_txt.append("▀", style=tc)
+            elif tc is None and bc is not None:
+                row_txt.append("▄", style=bc)
+            elif tc == bc:
+                row_txt.append("█", style=tc)
+            else:
+                row_txt.append("▀", style=f"{tc} on {bc}")
+        rows.append(row_txt)
+    return rows
+
+
+def build_localgravity_banner(
+    *,
+    model_path: str,
+    modality_info: LiteRTModalityInfo,
+    accelerator_status: AcceleratorStatus,
+    workspace: str,
+    max_kv_tokens: int = LITERT_MAX_KV_TOKENS,
+    speculative_mode: str = "off",
+    sandbox_enabled: bool = True,
+    subagents_count: int = 0,
+    skills_count: int | None = None,
+    active_mcps: int = 0,
+    total_mcps: int = 0,
+    triggers_note: str | None = None,
+    hybrid_enabled: bool = False,
+    session_id: str | None = None,
+    mode: str = "tui",  # "tui" | "cli"
+) -> Text:
+    """Builds the 6-row TrueColor pixel-art + session metadata banner for TUI and CLI."""
+    ag_ver, lt_ver = _get_runtime_versions()
+    hw_label = _get_host_hardware_summary_safe()
+    mdl_label = format_model_display_name(model_path)
+    try:
+        mdl_gb = os.path.getsize(os.path.expanduser(model_path)) / (1024**3)
+        size_str = f"{mdl_gb:.1f} GiB  •  "
+    except OSError:
+        size_str = ""
+
+    mods = ["Text"]
+    if modality_info.vision:
+        mods.append("Vision")
+    if modality_info.audio:
+        mods.append("Audio")
+    _, _, ceiling = compute_litert_context_limits(max_kv_tokens)
+
+    short_ws = workspace.replace(os.path.expanduser("~"), "~")
+    branch = _detect_git_branch_fast(workspace)
+
+    # Build the 6 right-column metadata rows
+    r0 = Text()
+    r0.append(f"LocalGravity {LOCALGRAVITY_VERSION}", style="bold #38bdf8")
+    r0.append(f"  •  Antigravity SDK {ag_ver}  •  LiteRT-LM {lt_ver}", style="dim")
+
+    r1 = Text()
+    r1.append(hw_label, style="bold")
+    r1.append("  •  ", style="dim")
+    r1.append(accelerator_status.display_name, style="#22d3ee")
+    if speculative_mode != "off":
+        r1.append(f"  •  ⚡ MTP:{speculative_mode}", style="bold #fbbf24")
+
+    r2 = Text()
+    r2.append("Model: ", style="dim")
+    r2.append(mdl_label, style="bold #fbbf24")
+    r2.append(
+        f"  ({size_str}{' + '.join(mods)}  •  {format_token_count(max_kv_tokens)} KV / {format_token_count(ceiling)} Ctx)",
+        style="dim",
+    )
+
+    r3 = Text()
+    if sandbox_enabled:
+        r3.append("🛡 Sandbox ON", style="#4ade80")
+    else:
+        r3.append("Sandbox OFF", style="dim")
+    r3.append(f"  •  {subagents_count} subagents", style="dim")
+    if triggers_note is not None:
+        r3.append(f"  •  {triggers_note}", style="dim")
+    if skills_count is not None:
+        r3.append(f"  •  {skills_count} skill{'s' if skills_count != 1 else ''}", style="dim")
+    else:
+        r3.append("  •  skills off", style="dim")
+    r3.append(f"  •  {active_mcps}/{total_mcps} MCP", style="dim")
+    if hybrid_enabled:
+        r3.append("  •  ☁ Hybrid ON", style="bold #818cf8")
+
+    r4 = Text()
+    r4.append(short_ws, style="bold")
+    if branch:
+        r4.append(f" ({branch})", style="#a78bfa")
+    if session_id:
+        r4.append(f"  •  Session {session_id[:8]}", style="dim")
+
+    r5 = Text()
+    if mode == "tui":
+        shortcuts = [
+            ("F1", "Guide"),
+            ("Ctrl+F", "Guardrails"),
+            ("Ctrl+Y", "Triggers"),
+            ("Ctrl+B", "Agents"),
+            ("Ctrl+G", "MCP"),
+            ("Ctrl+S", "Skills"),
+            ("/context", ""),
+            ("/model", ""),
+            ("/help", ""),
+        ]
+        for idx, (key_lbl, desc_lbl) in enumerate(shortcuts):
+            if idx > 0:
+                r5.append("  │  ", style="dim")
+            r5.append(key_lbl, style="#38bdf8")
+            if desc_lbl:
+                r5.append(f" {desc_lbl}", style="dim")
+    else:
+        r5.append("Interactive CLI  •  Type ", style="dim")
+        r5.append("exit", style="#38bdf8")
+        r5.append(" or ", style="dim")
+        r5.append("quit", style="#38bdf8")
+        r5.append(" (or press Ctrl+C) to end session", style="dim")
+
+    emblem_rows = _render_emblem_rows()
+    meta_rows = [r0, r1, r2, r3, r4, r5]
+
+    banner = Text(no_wrap=True, overflow="ellipsis")
+    for idx, (emb, meta) in enumerate(zip(emblem_rows, meta_rows)):
+        if idx > 0:
+            banner.append("\n")
+        banner.append_text(emb)
+        banner.append("   ")
+        banner.append_text(meta)
+    return banner
+
+
+def _get_host_hardware_summary_safe() -> str:
+    try:
+        return _get_host_hardware_label()
+    except Exception:
+        return platform.machine() or "Local Host"
